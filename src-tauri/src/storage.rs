@@ -1,0 +1,213 @@
+use std::{fs, path::PathBuf};
+
+use anyhow::{Context, Result};
+use keyring::Entry;
+
+use crate::model::{AppConfig, AuthType, ProjectConfig, ProjectInput};
+
+const KEYRING_SERVICE: &str = "com.ssh-tunnel.desktop";
+
+pub struct ConfigStore {
+    data_dir: PathBuf,
+    config: AppConfig,
+}
+
+impl ConfigStore {
+    pub fn load() -> Result<Self> {
+        let exe = std::env::current_exe().context("실행 파일 위치를 확인하지 못했습니다")?;
+        let parent = exe.parent().context("실행 파일 폴더를 확인하지 못했습니다")?;
+        let data_dir = parent.join("ssh-tunnel-data");
+        fs::create_dir_all(&data_dir).with_context(|| {
+            format!("설정 폴더를 만들 수 없습니다: {}", data_dir.display())
+        })?;
+
+        let config_path = data_dir.join("projects.json");
+        let config = if config_path.exists() {
+            let raw = fs::read_to_string(&config_path).context("설정 파일을 읽지 못했습니다")?;
+            serde_json::from_str(&raw).context("설정 파일 형식이 올바르지 않습니다")?
+        } else {
+            AppConfig::default()
+        };
+
+        Ok(Self { data_dir, config })
+    }
+
+    pub fn data_dir_string(&self) -> String {
+        self.data_dir.to_string_lossy().into_owned()
+    }
+
+    pub fn config(&self) -> AppConfig {
+        self.config.clone()
+    }
+
+    pub fn project(&self, id: &str) -> Option<ProjectConfig> {
+        self.config.projects.iter().find(|p| p.id == id).cloned()
+    }
+
+    pub fn save_project(&mut self, mut input: ProjectInput) -> Result<ProjectConfig> {
+        validate_input(&input)?;
+        if input.id.trim().is_empty() {
+            input.id = uuid::Uuid::new_v4().to_string();
+        }
+        for tunnel in &mut input.tunnels {
+            if tunnel.id.trim().is_empty() {
+                tunnel.id = uuid::Uuid::new_v4().to_string();
+            }
+        }
+
+        let existing_bastion = self
+            .config
+            .projects
+            .iter()
+            .find(|project| project.id == input.id)
+            .map(|project| project.bastion.clone());
+        if let Some(existing) = &existing_bastion {
+            if existing.auth_type != input.bastion.auth_type {
+                let _ = delete_secret(&input.id, existing.auth_type);
+            }
+            if existing.host != input.bastion.host || existing.port != input.bastion.port {
+                input.bastion.host_key_fingerprint = None;
+            }
+        }
+
+        let secret = match input.bastion.auth_type {
+            AuthType::Password => input.password.as_deref(),
+            AuthType::Pem => input.pem_passphrase.as_deref(),
+        };
+        if let Some(value) = secret.filter(|value| !value.is_empty()) {
+            set_secret(&input.id, input.bastion.auth_type, value)?;
+            input.bastion.has_secret = true;
+        } else if existing_bastion.is_some_and(|existing| {
+            existing.auth_type == input.bastion.auth_type && existing.has_secret
+        })
+        {
+            input.bastion.has_secret = true;
+        }
+
+        let project = ProjectConfig {
+            id: input.id,
+            name: input.name.trim().to_owned(),
+            bastion: input.bastion,
+            tunnels: input.tunnels,
+            auto_reconnect: input.auto_reconnect,
+            retry_interval_secs: input.retry_interval_secs,
+            health_check_interval_secs: input.health_check_interval_secs,
+        };
+
+        if let Some(existing) = self
+            .config
+            .projects
+            .iter_mut()
+            .find(|item| item.id == project.id)
+        {
+            *existing = project.clone();
+        } else {
+            self.config.projects.push(project.clone());
+        }
+        self.persist()?;
+        Ok(project)
+    }
+
+    pub fn update_fingerprint(&mut self, id: &str, fingerprint: String) -> Result<()> {
+        if let Some(project) = self.config.projects.iter_mut().find(|p| p.id == id) {
+            project.bastion.host_key_fingerprint = Some(fingerprint);
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_project(&mut self, id: &str) -> Result<()> {
+        self.config.projects.retain(|project| project.id != id);
+        let _ = delete_secret(id, AuthType::Password);
+        let _ = delete_secret(id, AuthType::Pem);
+        self.persist()
+    }
+
+    pub fn export_to(&self, path: PathBuf) -> Result<()> {
+        let raw = serde_json::to_string_pretty(&self.config)?;
+        fs::write(&path, raw)
+            .with_context(|| format!("내보내기 파일을 저장하지 못했습니다: {}", path.display()))
+    }
+
+    pub fn import_from(&mut self, path: PathBuf) -> Result<AppConfig> {
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("가져오기 파일을 읽지 못했습니다: {}", path.display()))?;
+        let mut imported: AppConfig =
+            serde_json::from_str(&raw).context("가져오기 파일 형식이 올바르지 않습니다")?;
+        if imported.version != 1 {
+            anyhow::bail!("지원하지 않는 설정 버전입니다: {}", imported.version);
+        }
+        for project in &self.config.projects {
+            let _ = delete_secret(&project.id, AuthType::Password);
+            let _ = delete_secret(&project.id, AuthType::Pem);
+        }
+        for project in &mut imported.projects {
+            project.bastion.has_secret = false;
+        }
+        self.config = imported;
+        self.persist()?;
+        Ok(self.config.clone())
+    }
+
+    fn persist(&self) -> Result<()> {
+        let path = self.data_dir.join("projects.json");
+        let raw = serde_json::to_string_pretty(&self.config)?;
+        fs::write(&path, raw).context("설정 파일을 저장하지 못했습니다")
+    }
+}
+
+pub fn get_secret(project_id: &str, auth_type: AuthType) -> Result<Option<String>> {
+    let entry = Entry::new(KEYRING_SERVICE, &secret_name(project_id, auth_type))?;
+    match entry.get_password() {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn set_secret(project_id: &str, auth_type: AuthType, value: &str) -> Result<()> {
+    Entry::new(KEYRING_SERVICE, &secret_name(project_id, auth_type))?
+        .set_password(value)
+        .context("Windows 자격 증명 관리자에 인증 정보를 저장하지 못했습니다")
+}
+
+fn delete_secret(project_id: &str, auth_type: AuthType) -> Result<()> {
+    let entry = Entry::new(KEYRING_SERVICE, &secret_name(project_id, auth_type))?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn secret_name(project_id: &str, auth_type: AuthType) -> String {
+    let suffix = match auth_type {
+        AuthType::Password => "password",
+        AuthType::Pem => "pem-passphrase",
+    };
+    format!("{project_id}:{suffix}")
+}
+
+fn validate_input(input: &ProjectInput) -> Result<()> {
+    if input.name.trim().is_empty() {
+        anyhow::bail!("프로젝트 이름을 입력하세요");
+    }
+    if input.bastion.host.trim().is_empty() || input.bastion.username.trim().is_empty() {
+        anyhow::bail!("Bastion 호스트와 사용자 ID를 입력하세요");
+    }
+    if input.bastion.auth_type == AuthType::Pem && input.bastion.pem_path.trim().is_empty() {
+        anyhow::bail!("PEM 키 파일 경로를 입력하세요");
+    }
+    if input.tunnels.is_empty() {
+        anyhow::bail!("터널을 하나 이상 추가하세요");
+    }
+    let mut bindings = std::collections::HashSet::new();
+    for tunnel in &input.tunnels {
+        if tunnel.name.trim().is_empty() || tunnel.remote_host.trim().is_empty() {
+            anyhow::bail!("모든 터널의 이름과 대상 호스트를 입력하세요");
+        }
+        if tunnel.enabled && !bindings.insert((&tunnel.local_host, tunnel.local_port)) {
+            anyhow::bail!("같은 로컬 주소와 포트를 중복 사용할 수 없습니다");
+        }
+    }
+    Ok(())
+}

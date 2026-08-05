@@ -2,6 +2,8 @@
   "name": "ssh-tunnel",
   "private": true,
   "version": "0.1.0",
+  "author": "Hotkkangs <nathak@jw2.org>",
+  "homepage": "https://www.j2w2.org",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -13,6 +15,7 @@
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-dialog": "^2",
     "@tauri-apps/plugin-opener": "^2"
   },
   "devDependencies": {
