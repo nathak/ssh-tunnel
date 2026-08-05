@@ -12,7 +12,7 @@ use russh::{
 use tauri::{AppHandle, Emitter};
 use tokio::{
     io::copy_bidirectional,
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::{Mutex, RwLock},
 };
 use tokio_util::sync::CancellationToken;

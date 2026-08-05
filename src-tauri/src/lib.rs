@@ -6,7 +6,7 @@ use std::{path::PathBuf, sync::{Arc, Mutex}};
 
 use model::{AppConfig, ConfigEnvelope, ProjectConfig, ProjectInput, ProjectStatus};
 use storage::ConfigStore;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tunnel::TunnelManager;
 
 struct AppState {
@@ -79,8 +79,9 @@ async fn stop_project(
     app: AppHandle,
     state: State<'_, AppState>,
     project_id: String,
-) {
+) -> Result<(), String> {
     state.manager.stop(&app, &project_id).await;
+    Ok(())
 }
 
 #[tauri::command]
