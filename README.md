@@ -1,6 +1,6 @@
 # Tunnel Desk
 
-Tauri 2, Rust, React, TypeScript로 만든 Windows용 SSH 로컬 포트 포워딩 관리 앱입니다.
+Tauri 2, Rust, React, TypeScript로 만든 Windows 및 macOS용 SSH 로컬 포트 포워딩 관리 앱입니다.
 
 ## 주요 기능
 
@@ -10,33 +10,60 @@ Tauri 2, Rust, React, TypeScript로 만든 Windows용 SSH 로컬 포트 포워�
 - SSH ping 상태 확인과 연결 종료 시 자동 재시도
 - JSON 설정 가져오기/내보내기
 - Bastion 호스트 키 최초 신뢰(TOFU) 후 지문 고정
+- Windows Credential Manager 및 macOS Keychain 인증정보 저장
 
-일반 설정은 실행 파일이 있는 폴더의 `ssh-tunnel-data/projects.json`에 저장됩니다. 비밀번호와 PEM 암호는 설정 파일에 기록하지 않고 Windows 자격 증명 관리자에 저장합니다. 내보낸 JSON에도 인증 정보는 포함되지 않습니다.
+일반 설정은 운영체제의 앱 데이터 폴더 아래 `ssh-tunnel-data/projects.json`에 저장됩니다. 이전 Windows 버전이 실행 파일 옆에 저장한 설정은 새 위치로 처음 실행할 때 자동 복사됩니다. 비밀번호와 PEM 암호는 JSON에 기록하지 않으며 내보낸 파일에도 포함되지 않습니다.
 
 ## 개발 실행
 
-Windows에서 Node.js LTS, Rust MSVC 툴체인, Microsoft C++ Build Tools, WebView2 Runtime이 필요합니다.
+공통으로 Node.js LTS와 Rust 툴체인이 필요합니다.
+
+### Windows
+
+Microsoft C++ Build Tools와 WebView2 Runtime을 준비합니다.
 
 ```powershell
 npm install
 npm run tauri dev
 ```
 
-프론트엔드만 확인하려면 다음 명령을 사용합니다.
+### macOS
 
-```powershell
-npm run dev
+Xcode Command Line Tools를 설치한 Mac에서 실행합니다.
+
+```bash
+xcode-select --install
+npm install
+npm run tauri dev
 ```
 
-## 패키징
+## 로컬 패키징
+
+Windows NSIS 설치 파일:
 
 ```powershell
 npm run tauri build -- --bundles nsis
 ```
 
-설치 파일은 `src-tauri/target/release/bundle/nsis`에 생성됩니다.
+macOS DMG:
 
-GitHub 저장소의 `Actions` 탭에서 `Windows package` 워크플로를 수동 실행해도 NSIS 설치 파일을 만들 수 있습니다. 결과는 실행 화면의 Artifacts에서 7일 동안 내려받을 수 있습니다.
+```bash
+npm run tauri build -- --bundles dmg
+```
+
+macOS 패키지는 Mac에서 빌드해야 합니다.
+
+## GitHub Actions 패키징
+
+GitHub 저장소의 `Actions` 탭에서 `Desktop package` 워크플로를 수동 실행하면 다음 파일을 동시에 만듭니다.
+
+- Windows x64 NSIS 설치 파일
+- macOS Apple Silicon DMG
+- macOS Intel DMG
+
+워크플로는 수동 실행만 지원하므로 실행하지 않으면 비용이 발생하지 않습니다. private 저장소의 macOS 러너 사용 시간은 GitHub Actions 사용량에 포함됩니다.
+
+현재 macOS CI 빌드는 테스트용 ad-hoc 서명을 사용합니다. 외부 사용자에게 배포할 때는 Apple Developer의 `Developer ID Application` 인증서와 Apple 공증 설정을 추가해야 Gatekeeper 경고를 줄일 수 있습니다.
 
 ## 설정 예시
 

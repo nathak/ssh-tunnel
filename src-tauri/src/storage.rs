@@ -2,6 +2,7 @@ use std::{fs, path::PathBuf};
 
 use anyhow::{Context, Result};
 use keyring::Entry;
+use tauri::{AppHandle, Manager};
 
 use crate::model::{AppConfig, AuthType, ProjectConfig, ProjectInput};
 
@@ -13,13 +14,17 @@ pub struct ConfigStore {
 }
 
 impl ConfigStore {
-    pub fn load() -> Result<Self> {
-        let exe = std::env::current_exe().context("실행 파일 위치를 확인하지 못했습니다")?;
-        let parent = exe.parent().context("실행 파일 폴더를 확인하지 못했습니다")?;
-        let data_dir = parent.join("ssh-tunnel-data");
+    pub fn load(app: &AppHandle) -> Result<Self> {
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .context("운영체제의 앱 데이터 폴더를 확인하지 못했습니다")?
+            .join("ssh-tunnel-data");
         fs::create_dir_all(&data_dir).with_context(|| {
             format!("설정 폴더를 만들 수 없습니다: {}", data_dir.display())
         })?;
+
+        migrate_legacy_config(&data_dir)?;
 
         let config_path = data_dir.join("projects.json");
         let config = if config_path.exists() {
@@ -154,6 +159,31 @@ impl ConfigStore {
         let raw = serde_json::to_string_pretty(&self.config)?;
         fs::write(&path, raw).context("설정 파일을 저장하지 못했습니다")
     }
+}
+
+fn migrate_legacy_config(data_dir: &std::path::Path) -> Result<()> {
+    let target = data_dir.join("projects.json");
+    if target.exists() {
+        return Ok(());
+    }
+
+    let Some(legacy_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|parent| parent.join("ssh-tunnel-data")))
+    else {
+        return Ok(());
+    };
+    let legacy = legacy_dir.join("projects.json");
+    if legacy.exists() && legacy != target {
+        fs::copy(&legacy, &target).with_context(|| {
+            format!(
+                "기존 설정을 앱 데이터 폴더로 옮기지 못했습니다: {} -> {}",
+                legacy.display(),
+                target.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 pub fn get_secret(project_id: &str, auth_type: AuthType) -> Result<Option<String>> {

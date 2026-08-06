@@ -1,4 +1,4 @@
-name: Windows package
+name: Desktop package
 
 on:
   workflow_dispatch:
@@ -7,14 +7,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-package
+  group: desktop-package
   cancel-in-progress: true
 
 jobs:
   build-windows:
-    name: Build Windows installer
+    name: Build Windows x64 installer
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
 
     steps:
       - name: Check out repository
@@ -38,8 +38,55 @@ jobs:
       - name: Upload Windows installer
         uses: actions/upload-artifact@v7
         with:
-          name: ssh-tunnel-windows-x64
+          name: tunnel-desk-windows-x64
           path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  build-macos:
+    name: Build macOS ${{ matrix.name }} DMG
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Apple-Silicon
+            runner: macos-15
+            target: aarch64-apple-darwin
+            artifact: tunnel-desk-macos-apple-silicon
+          - name: Intel
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact: tunnel-desk-macos-intel
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Set up Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build ad-hoc signed DMG
+        run: npm run tauri build -- --bundles dmg --target ${{ matrix.target }}
+
+      - name: Upload macOS DMG
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
