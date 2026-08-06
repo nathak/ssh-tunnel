@@ -1,5 +1,10 @@
 # Tunnel Desk
 
+## 최신 릴리스 다운로드
+
+- [GitHub에서 최신 릴리스 확인 및 다운로드](https://github.com/nathak/ssh-tunnel/releases/latest)
+- [Windows x64 설치 파일 다운로드 (v0.1.0)](https://github.com/nathak/ssh-tunnel/releases/download/v0.1.0/SSH.Tunnel_0.1.0_x64-setup.exe)
+
 Tauri 2, Rust, React, TypeScript로 만든 Windows용 SSH 로컬 포트 포워딩 관리 앱입니다.
 
 ## 주요 기능
