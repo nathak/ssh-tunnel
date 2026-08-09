@@ -140,7 +140,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let store = ConfigStore::load()
+            let store = ConfigStore::load(app.handle())
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
             app.manage(AppState {
                 store: Arc::new(Mutex::new(store)),
