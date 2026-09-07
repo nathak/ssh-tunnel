@@ -72,7 +72,20 @@ GitHub 저장소의 `Actions` 탭에서 `Desktop package` 워크플로를 수동
 
 빌드된 파일은 [v0.1.0 릴리스](https://github.com/nathak/ssh-tunnel/releases/tag/v0.1.0)에 정식 등록되어 있으며(2026-09-07, `Actions` 실행 [34093332367](https://github.com/nathak/ssh-tunnel/actions/runs/34093332367) 결과물), 위 "최신 릴리스 다운로드" 링크로 바로 받을 수 있습니다.
 
-현재 macOS 빌드는 테스트용 ad-hoc 서명을 사용합니다. 실행 시 Gatekeeper 경고가 뜨면 파일을 마우스 우클릭 후 "열기"를 선택하세요. 외부 사용자에게 정식 배포할 때는 Apple Developer의 `Developer ID Application` 인증서와 Apple 공증 설정을 추가해야 경고를 없앨 수 있습니다.
+현재 macOS 빌드는 테스트용 ad-hoc 서명을 사용합니다. 외부 사용자에게 정식 배포할 때는 Apple Developer의 `Developer ID Application` 인증서와 Apple 공증 설정을 추가해야 아래 경고를 없앨 수 있습니다.
+
+### macOS에서 "손상되었습니다" 오류 해결
+
+ad-hoc 서명 + 다운로드 격리(quarantine) 속성 때문에 Gatekeeper가 앱을 신뢰하지 못해 나오는 오류입니다. 실제로 파일이 손상된 것은 아닙니다.
+
+1. DMG를 열어 `SSH Tunnel.app`을 반드시 **`Applications` 폴더로 먼저 옮깁니다.** (DMG가 마운트된 상태인 `/Volumes/...` 위치는 읽기 전용이라 아래 명령이 조용히 실패합니다 — `xattr` 명령이 안 먹는 가장 흔한 원인입니다.)
+2. 터미널에서 실행:
+   ```bash
+   sudo xattr -rd com.apple.quarantine "/Applications/SSH Tunnel.app"
+   ```
+   (관리자 비밀번호 입력 필요. `-cr` 대신 `-rd com.apple.quarantine`을 쓰면 다른 속성 삭제 중 권한 오류로 전체가 실패하는 것을 피할 수 있습니다.)
+3. 그래도 안 열리면: `시스템 설정 > 개인정보 보호 및 보안`으로 이동해 화면 하단에 뜨는 "그래도 열기" 버튼을 클릭합니다. (앱을 한 번 더블클릭해서 차단 메시지를 먼저 띄운 뒤에만 이 버튼이 나타납니다.)
+4. 다운로드한 DMG 파일이 실제로 깨졌을 수도 있으니, 계속 실패하면 릴리스 페이지에서 다시 내려받아 보세요.
 
 ## 설정 예시
 
