@@ -13,6 +13,7 @@ use crate::ssh::pool::SshHandle;
 const FLUSH_BYTES: usize = 32 * 1024;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 
+#[cfg_attr(test, derive(serde::Deserialize))]
 #[derive(Serialize, Clone, Debug)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum TerminalEvent {
@@ -130,7 +131,9 @@ async fn run_session(
                     flush(&mut buffer, on_event);
                     let _ = on_event.send(TerminalEvent::Exit { code: exit_status });
                 }
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                // ExitStatus는 Eof 뒤에 올 수 있으므로 Eof에서는 끝내지 않고 Close까지 기다린다.
+                Some(ChannelMsg::Eof) => flush(&mut buffer, on_event),
+                Some(ChannelMsg::Close) | None => {
                     break "셸이 종료되었습니다".to_owned();
                 }
                 Some(_) => {}

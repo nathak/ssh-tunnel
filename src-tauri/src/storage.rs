@@ -37,6 +37,15 @@ impl ConfigStore {
         Ok(Self { data_dir, config })
     }
 
+    /// 테스트에서 `AppHandle` 없이 임시 폴더로 저장소를 만든다.
+    #[cfg(test)]
+    pub fn in_dir(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir,
+            config: AppConfig::default(),
+        }
+    }
+
     pub fn data_dir_string(&self) -> String {
         self.data_dir.to_string_lossy().into_owned()
     }
@@ -199,7 +208,12 @@ fn migrate_legacy_config(data_dir: &std::path::Path) -> Result<()> {
 }
 
 pub fn get_secret(project_id: &str, auth_type: AuthType) -> Result<Option<String>> {
-    let entry = Entry::new(KEYRING_SERVICE, &secret_name(project_id, auth_type))?;
+    let entry = match Entry::new(KEYRING_SERVICE, &secret_name(project_id, auth_type)) {
+        Ok(entry) => entry,
+        // 일부 Linux keyutils 환경에서는 항목을 만드는 단계에서 NoEntry가 나온다. 저장된 값이 없다는 뜻이다.
+        Err(keyring::Error::NoEntry) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     match entry.get_password() {
         Ok(value) => Ok(Some(value)),
         Err(keyring::Error::NoEntry) => Ok(None),

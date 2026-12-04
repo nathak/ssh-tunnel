@@ -48,6 +48,7 @@ pub struct SftpOpened {
     pub home: String,
 }
 
+#[cfg_attr(test, derive(serde::Deserialize))]
 #[derive(Serialize, Clone, Debug)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum TransferEvent {

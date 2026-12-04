@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod e2e_test;
 mod model;
 mod sftp;
 mod ssh;
