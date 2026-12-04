@@ -5,10 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use russh::{
-    client::{self, Handler, Handle},
-    keys::{load_secret_key, PrivateKeyWithHashAlg, PublicKey},
-};
+use russh::client::Handle;
 use tauri::{AppHandle, Emitter};
 use tokio::{
     io::copy_bidirectional,
@@ -19,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     model::{AuthType, ConnectionState, ProjectConfig, ProjectStatus, TunnelConfig},
+    ssh::connect::{connect_authenticated, ClientHandler},
     storage::{get_secret, ConfigStore},
 };
 
@@ -229,55 +227,7 @@ async fn connect_and_forward(
         listeners.push((listener, tunnel));
     }
 
-    let observed = Arc::new(StdMutex::new(None));
-    let handler = ClientHandler {
-        expected_fingerprint: project.bastion.host_key_fingerprint.clone(),
-        observed_fingerprint: Arc::clone(&observed),
-    };
-    let config = Arc::new(client::Config::default());
-    let address = (project.bastion.host.as_str(), project.bastion.port);
-    let mut session = client::connect(config, address, handler)
-        .await
-        .with_context(|| format!("Bastion SSH 연결 실패: {}:{}", address.0, address.1))?;
-
-    let authenticated = match project.bastion.auth_type {
-        AuthType::Password => {
-            session
-                .authenticate_password(
-                    project.bastion.username.clone(),
-                    secret.context("SSH 비밀번호가 없습니다")?.to_owned(),
-                )
-                .await?
-                .success()
-        }
-        AuthType::Pem => {
-            let key = load_secret_key(
-                &project.bastion.pem_path,
-                secret.filter(|value| !value.is_empty()),
-            )
-            .with_context(|| format!("PEM 키를 읽지 못했습니다: {}", project.bastion.pem_path))?;
-            let hash = session.best_supported_rsa_hash().await?.flatten();
-            session
-                .authenticate_publickey(
-                    project.bastion.username.clone(),
-                    PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-                )
-                .await?
-                .success()
-        }
-    };
-    if !authenticated {
-        anyhow::bail!("SSH 인증에 실패했습니다");
-    }
-
-    if project.bastion.host_key_fingerprint.is_none() {
-        if let Some(fingerprint) = observed.lock().ok().and_then(|value| value.clone()) {
-            store
-                .lock()
-                .map_err(|_| anyhow::anyhow!("설정 잠금이 손상되었습니다"))?
-                .update_fingerprint(&project.id, fingerprint)?;
-        }
-    }
+    let session = connect_authenticated(store, &project.id, secret).await?;
 
     manager
         .set_status(
@@ -366,29 +316,6 @@ async fn accept_connections(
                 }
             }
         });
-    }
-}
-
-#[derive(Clone)]
-struct ClientHandler {
-    expected_fingerprint: Option<String>,
-    observed_fingerprint: Arc<StdMutex<Option<String>>>,
-}
-
-impl Handler for ClientHandler {
-    type Error = russh::Error;
-
-    async fn check_server_key(&mut self, server_public_key: &PublicKey) -> Result<bool, Self::Error> {
-        let fingerprint = server_public_key
-            .fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
-            .to_string();
-        if let Ok(mut observed) = self.observed_fingerprint.lock() {
-            *observed = Some(fingerprint.clone());
-        }
-        Ok(self
-            .expected_fingerprint
-            .as_ref()
-            .is_none_or(|expected| expected == &fingerprint))
     }
 }
 
