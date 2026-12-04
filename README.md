@@ -17,6 +17,10 @@ Tauri 2, Rust, React, TypeScript로 만든 Windows/macOS용 SSH 로컬 포트 �
 - SSH ping 상태 확인과 연결 종료 시 자동 재시도
 - JSON 설정 가져오기/내보내기
 - Bastion 호스트 키 최초 신뢰(TOFU) 후 지문 고정
+- Bastion에 접속하는 내장 SSH 터미널(여러 탭, 한글 입력·출력, 창 크기 변경 지원)
+- SFTP 파일 탐색기: 목록 조회, 업로드·다운로드(진행률과 취소), 새 폴더, 이름 변경, 삭제(파일과 빈 폴더)
+- 터미널과 SFTP는 터널과 별도의 연결을 쓰므로 터널을 재연결해도 세션이 끊기지 않음
+- 처음 접속하는 서버는 호스트 키 지문을 확인한 뒤에만 연결하고, 지문이 바뀌면 연결을 거부
 - Windows Credential Manager 및 macOS Keychain 인증정보 저장
 
 일반 설정은 운영체제의 앱 데이터 폴더 아래 `ssh-tunnel-data/projects.json`에 저장됩니다. 이전 Windows 버전이 실행 파일 옆에 저장한 설정은 새 위치로 처음 실행할 때 자동 복사됩니다. 비밀번호와 PEM 암호는 JSON에 기록하지 않으며 내보낸 파일에도 포함되지 않습니다.

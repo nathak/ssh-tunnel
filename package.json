@@ -1,7 +1,7 @@
 {
   "name": "ssh-tunnel",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "Hotkkangs <nathak@jw2.org>",
   "homepage": "https://www.j2w2.org",
   "type": "module",

@@ -1,6 +1,6 @@
 [package]
 name = "ssh-tunnel"
-version = "0.1.0"
+version = "0.2.0"
 description = "A desktop SSH tunnel manager built with Tauri"
 authors = ["Hotkkangs <nathak@jw2.org>"]
 homepage = "https://www.j2w2.org"
