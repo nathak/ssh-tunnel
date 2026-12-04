@@ -1,0 +1,74 @@
+import { invoke } from "@tauri-apps/api/core";
+
+/** 백엔드 `ConnectErrorPayload`. 터미널·SFTP 연결이 실패했을 때 오는 값이다. */
+export type ConnectError =
+  | { kind: "hostKeyUnknown"; fingerprint: string; message: string }
+  | { kind: "hostKeyMismatch"; expected: string; got: string; message: string }
+  | { kind: "other"; message: string };
+
+export type TerminalEvent =
+  | { kind: "data"; data: string }
+  | { kind: "exit"; code: number }
+  | { kind: "closed"; reason: string };
+
+export type EntryKind = "file" | "dir" | "symlink" | "other";
+
+export interface RemoteEntry {
+  name: string;
+  path: string;
+  kind: EntryKind;
+  size: number;
+  modified?: number | null;
+}
+
+export interface SftpOpened {
+  sessionId: string;
+  home: string;
+}
+
+export type TransferEvent =
+  | { kind: "started"; total: number }
+  | { kind: "progress"; done: number; total: number }
+  | { kind: "completed" }
+  | { kind: "failed"; message: string }
+  | { kind: "cancelled" };
+
+export function toConnectError(error: unknown): ConnectError {
+  if (typeof error === "object" && error !== null && "kind" in error && "message" in error) {
+    return error as ConnectError;
+  }
+  return { kind: "other", message: typeof error === "string" ? error : String(error) };
+}
+
+export const trustHostKey = (projectId: string, fingerprint: string) =>
+  invoke<void>("trust_host_key", { projectId, fingerprint });
+
+export const resetHostKey = (projectId: string) => invoke<void>("reset_host_key", { projectId });
+
+/** 원격 경로는 항상 POSIX 방식(`/`)으로 이어 붙인다. */
+export function joinRemote(dir: string, name: string) {
+  return dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
+}
+
+export function parentRemote(path: string) {
+  const trimmed = path.length > 1 ? path.replace(/\/+$/, "") : path;
+  const index = trimmed.lastIndexOf("/");
+  return index <= 0 ? "/" : trimmed.slice(0, index);
+}
+
+/** 로컬 경로(Windows의 `\` 포함)에서 파일 이름만 뽑는다. */
+export function localBaseName(path: string) {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+}
+
+export function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[unit]}`;
+}

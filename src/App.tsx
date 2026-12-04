@@ -4,9 +4,13 @@ import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { SftpView } from "./components/SftpView";
+import { TerminalView } from "./components/TerminalView";
 import "./App.css";
+import "./session.css";
 
 type AuthType = "password" | "pem";
+type WorkView = "tunnel" | "terminal" | "files";
 type ConnectionState = "stopped" | "connecting" | "connected" | "retrying" | "error";
 
 interface BastionConfig {
@@ -102,6 +106,10 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [appVersion, setAppVersion] = useState("0.1.0");
+  const [view, setView] = useState<WorkView>("tunnel");
+  // 한 번 연 프로젝트의 터미널/파일 화면은 탭을 바꿔도 세션이 유지되도록 계속 마운트해 둔다.
+  const [terminalProjects, setTerminalProjects] = useState<string[]>([]);
+  const [sftpProjects, setSftpProjects] = useState<string[]>([]);
 
   const status = selectedId ? statuses[selectedId] : undefined;
   const running = status && ["connecting", "connected", "retrying"].includes(status.state);
@@ -136,10 +144,19 @@ function App() {
     };
   }, []);
 
+  const switchView = (next: WorkView) => {
+    setView(next);
+    if (!selectedId) return;
+    if (next === "terminal") setTerminalProjects((current) => current.includes(selectedId) ? current : [...current, selectedId]);
+    if (next === "files") setSftpProjects((current) => current.includes(selectedId) ? current : [...current, selectedId]);
+  };
+
   const selectProject = (project: ProjectConfig) => {
     setSelectedId(project.id);
     setDraft(toDraft(project));
     setNotice("");
+    if (view === "terminal") setTerminalProjects((current) => current.includes(project.id) ? current : [...current, project.id]);
+    if (view === "files") setSftpProjects((current) => current.includes(project.id) ? current : [...current, project.id]);
   };
 
   const addProject = () => {
@@ -210,6 +227,8 @@ function App() {
       await invoke("delete_project", { projectId: selectedId });
       const remaining = projects.filter((project) => project.id !== selectedId);
       setProjects(remaining);
+      setTerminalProjects((current) => current.filter((id) => id !== selectedId));
+      setSftpProjects((current) => current.filter((id) => id !== selectedId));
       if (remaining[0]) selectProject(remaining[0]);
       else addProject();
       setNotice("프로젝트를 삭제했습니다.");
@@ -240,6 +259,8 @@ function App() {
     try {
       const config = await invoke<AppConfig>("import_config", { path });
       setProjects(config.projects);
+      setTerminalProjects([]);
+      setSftpProjects([]);
       if (config.projects[0]) selectProject(config.projects[0]); else addProject();
       setNotice("설정을 가져왔습니다. 각 프로젝트의 인증 정보를 다시 입력해 저장하세요.");
     } catch (error) { setNotice(errorText(error)); }
@@ -282,7 +303,16 @@ function App() {
           </div>
         </header>
 
-        <div className="content">
+        {selectedId && <div className="view-tabs">
+          <button className={view === "tunnel" ? "active" : ""} onClick={() => switchView("tunnel")}>터널</button>
+          <button className={view === "terminal" ? "active" : ""} onClick={() => switchView("terminal")}>터미널</button>
+          <button className={view === "files" ? "active" : ""} onClick={() => switchView("files")}>파일 (SFTP)</button>
+        </div>}
+
+        {terminalProjects.map((id) => <TerminalView key={id} projectId={id} host={projects.find((p) => p.id === id)?.bastion.host ?? ""} visible={view === "terminal" && selectedId === id} />)}
+        {sftpProjects.map((id) => <SftpView key={id} projectId={id} host={projects.find((p) => p.id === id)?.bastion.host ?? ""} visible={view === "files" && selectedId === id} />)}
+
+        <div className={`content ${view === "tunnel" || !selectedId ? "" : "hidden"}`}>
           {notice && <div className="notice"><span>i</span>{notice}<button onClick={() => setNotice("")}>×</button></div>}
           {status?.message && status.state !== "stopped" && <div className={`runtime-message ${status.state}`}>{status.message}</div>}
 
