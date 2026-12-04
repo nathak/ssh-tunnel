@@ -10,6 +10,7 @@ import { TargetCredentialsDialog } from "./components/TargetCredentialsDialog";
 import { WorkTabs } from "./components/WorkTabs";
 import { sameTarget } from "./api";
 import type { SessionTarget, TabKind, TargetSsh, WorkTab } from "./api";
+import type { Section } from "./components/WorkTabs";
 import "./App.css";
 import "./session.css";
 
@@ -113,7 +114,9 @@ function App() {
   const [appVersion, setAppVersion] = useState("0.1.0");
   // 프로젝트별로 사용자가 연 터미널/SFTP 탭. 모든 탭을 마운트해 두므로 탭을 바꿔도 세션이 유지된다.
   const [tabs, setTabs] = useState<Record<string, WorkTab[]>>({});
+  // 종류별(`프로젝트:종류`)로 선택된 탭, 그리고 프로젝트별로 열려 있는 큰 분류(터널/터미널/SFTP).
   const [activeTab, setActiveTab] = useState<Record<string, string>>({});
+  const [sections, setSections] = useState<Record<string, Section>>({});
   // 진행 중인 SFTP 전송이 있는 탭. 렌더링과 무관해서 ref로 둔다.
   const busyTabs = useRef(new Set<string>());
   // 대상 서버 접속 정보를 물어보는 중인 터널.
@@ -153,7 +156,12 @@ function App() {
   }, []);
 
   const selectedTabs = selectedId ? tabs[selectedId] ?? [] : [];
-  const current = selectedTabs.some((tab) => tab.id === activeTab[selectedId]) ? activeTab[selectedId] : "tunnel";
+  const current: Section = (selectedId && sections[selectedId]) || "tunnel";
+  // 선택된 탭이 없거나 닫혔다면 그 종류의 마지막 탭을 보여 준다.
+  const activeIdFor = (projectId: string, kind: TabKind) => {
+    const ofKind = (tabs[projectId] ?? []).filter((tab) => tab.kind === kind);
+    return ofKind.find((tab) => tab.id === activeTab[`${projectId}:${kind}`])?.id ?? ofKind[ofKind.length - 1]?.id ?? "";
+  };
 
   // 클릭 핸들러에서만 부른다. 상태 업데이터 안에서 다른 상태를 바꾸지 않는다(StrictMode는 업데이터를 두 번 실행한다).
   const openTab = (kind: TabKind, target: SessionTarget, secret?: string, skipCredentials = false) => {
@@ -171,29 +179,37 @@ function App() {
     const existing = list.find((tab) => tab.kind === kind && sameTarget(tab.target, target));
     // SFTP는 같은 대상의 탭이 있으면 새로 만들지 않고 그 탭으로 이동한다.
     if (kind === "sftp" && existing) {
-      setActiveTab((state) => ({ ...state, [selectedId]: existing.id }));
+      setActiveTab((state) => ({ ...state, [`${selectedId}:${kind}`]: existing.id }));
+      setSections((state) => ({ ...state, [selectedId]: kind }));
       return;
     }
     const seq = list.filter((tab) => tab.kind === kind && sameTarget(tab.target, target)).reduce((max, tab) => Math.max(max, tab.seq), 0) + 1;
     const tab: WorkTab = { id: crypto.randomUUID(), kind, target, seq, secret };
     setTabs((state) => ({ ...state, [selectedId]: [...(state[selectedId] ?? []), tab] }));
-    setActiveTab((state) => ({ ...state, [selectedId]: tab.id }));
+    setActiveTab((state) => ({ ...state, [`${selectedId}:${kind}`]: tab.id }));
+    setSections((state) => ({ ...state, [selectedId]: kind }));
   };
 
   // 탭을 배열에서 빼면 언마운트 정리 코드가 서버 쪽 세션도 닫는다.
   const closeTab = (id: string) => {
     if (!selectedId) return;
-    const list = tabs[selectedId] ?? [];
-    const index = list.findIndex((tab) => tab.id === id);
-    if (index < 0) return;
+    const closing = (tabs[selectedId] ?? []).find((tab) => tab.id === id);
+    if (!closing) return;
+    const siblings = (tabs[selectedId] ?? []).filter((tab) => tab.kind === closing.kind);
+    const index = siblings.findIndex((tab) => tab.id === id);
     if (busyTabs.current.has(id) && !window.confirm("파일 전송이 진행 중입니다. 탭을 닫으면 전송이 중단됩니다. 닫을까요?")) return;
     setTabs((state) => ({ ...state, [selectedId]: (state[selectedId] ?? []).filter((tab) => tab.id !== id) }));
-    if (current === id) setActiveTab((state) => ({ ...state, [selectedId]: list[index - 1]?.id ?? "tunnel" }));
+    // 닫은 탭이 선택돼 있었다면 왼쪽(없으면 오른쪽) 이웃을 선택한다.
+    if (activeIdFor(selectedId, closing.kind) === id) {
+      const next = siblings[index - 1] ?? siblings[index + 1];
+      setActiveTab((state) => ({ ...state, [`${selectedId}:${closing.kind}`]: next?.id ?? "" }));
+    }
   };
 
   const forgetProject = (projectId: string) => {
     setTabs((state) => Object.fromEntries(Object.entries(state).filter(([key]) => key !== projectId)));
-    setActiveTab((state) => Object.fromEntries(Object.entries(state).filter(([key]) => key !== projectId)));
+    setActiveTab((state) => Object.fromEntries(Object.entries(state).filter(([key]) => !key.startsWith(`${projectId}:`))));
+    setSections((state) => Object.fromEntries(Object.entries(state).filter(([key]) => key !== projectId)));
   };
 
   const selectProject = (project: ProjectConfig) => {
@@ -351,8 +367,10 @@ function App() {
           <WorkTabs
             project={projects.find((project) => project.id === selectedId)!}
             tabs={selectedTabs}
-            activeId={current}
-            onSelect={(id) => setActiveTab((state) => ({ ...state, [selectedId]: id }))}
+            section={current}
+            activeIds={{ ssh: activeIdFor(selectedId, "ssh"), sftp: activeIdFor(selectedId, "sftp") }}
+            onSection={(section) => setSections((state) => ({ ...state, [selectedId]: section }))}
+            onSelect={(kind, id) => setActiveTab((state) => ({ ...state, [`${selectedId}:${kind}`]: id }))}
             onClose={closeTab}
             onOpen={openTab}
           />
@@ -363,7 +381,7 @@ function App() {
           const target = tab.target;
           const tunnel = target.type === "tunnel" ? project?.tunnels.find((item) => item.id === target.tunnelId) : undefined;
           const host = tunnel ? `${tunnel.remoteHost}:${tunnel.remotePort}` : project?.bastion.host ?? "";
-          const visible = selectedId === projectId && activeTab[projectId] === tab.id;
+          const visible = selectedId === projectId && sections[projectId] === tab.kind && activeIdFor(projectId, tab.kind) === tab.id;
           return tab.kind === "ssh"
             ? <TerminalTab key={tab.id} projectId={projectId} target={target} secret={tab.secret} host={host} visible={visible} />
             : <SftpView key={tab.id} projectId={projectId} target={target} secret={tab.secret} host={host} visible={visible} onBusyChange={(busy) => { if (busy) busyTabs.current.add(tab.id); else busyTabs.current.delete(tab.id); }} />;

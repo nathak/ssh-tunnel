@@ -4,6 +4,8 @@ import type { SessionTarget, TabKind } from "../api";
 export interface PickerTunnel { id: string; name: string; address: string }
 
 interface Props {
+  /** 어느 종류의 탭을 여는 메뉴인지. */
+  kind: TabKind;
   tunnels: PickerTunnel[];
   position: { top: number; left: number };
   bastionLabel: string;
@@ -13,7 +15,7 @@ interface Props {
 }
 
 /** "＋" 버튼이 여는 메뉴. 접속 종류(터미널/SFTP)와 대상을 골라 새 탭을 만든다. */
-export function TargetPicker({ tunnels, position, bastionLabel, onPick, onGoTunnels, onClose }: Props) {
+export function TargetPicker({ kind, tunnels, position, bastionLabel, onPick, onGoTunnels, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -34,27 +36,17 @@ export function TargetPicker({ tunnels, position, bastionLabel, onPick, onGoTunn
   }, [onClose]);
 
   const bastion: SessionTarget = { type: "bastion" };
+  const icon = kind === "ssh" ? ">_" : "📁";
   return (
     <div className="target-picker" ref={ref} role="menu" style={{ top: position.top, left: position.left }}>
-      <div className="picker-section">터미널 열기</div>
-      <button role="menuitem" onClick={() => onPick("ssh", bastion)}>
-        <span className="picker-icon">&gt;_</span>
+      <div className="picker-section">{kind === "ssh" ? "터미널 열기" : "파일(SFTP) 열기"}</div>
+      <button role="menuitem" onClick={() => onPick(kind, bastion)}>
+        <span className="picker-icon">{icon}</span>
         <span><strong>Bastion</strong><small>{bastionLabel}</small></span>
       </button>
       {tunnels.map((tunnel) => (
-        <button key={tunnel.id} role="menuitem" onClick={() => onPick("ssh", { type: "tunnel", tunnelId: tunnel.id })}>
-          <span className="picker-icon">&gt;_</span>
-          <span><strong>{tunnel.name}</strong><small>{tunnel.address}</small></span>
-        </button>
-      ))}
-      <div className="picker-section">파일(SFTP) 열기</div>
-      <button role="menuitem" onClick={() => onPick("sftp", bastion)}>
-        <span className="picker-icon">📁</span>
-        <span><strong>Bastion</strong><small>{bastionLabel}</small></span>
-      </button>
-      {tunnels.map((tunnel) => (
-        <button key={tunnel.id} role="menuitem" onClick={() => onPick("sftp", { type: "tunnel", tunnelId: tunnel.id })}>
-          <span className="picker-icon">📁</span>
+        <button key={tunnel.id} role="menuitem" onClick={() => onPick(kind, { type: "tunnel", tunnelId: tunnel.id })}>
+          <span className="picker-icon">{icon}</span>
           <span><strong>{tunnel.name}</strong><small>{tunnel.address}</small></span>
         </button>
       ))}
