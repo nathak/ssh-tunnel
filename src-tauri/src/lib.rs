@@ -1,4 +1,5 @@
 mod model;
+mod sftp;
 mod ssh;
 mod storage;
 mod terminal;
@@ -9,6 +10,7 @@ use std::{path::PathBuf, sync::{Arc, Mutex}};
 use model::{AppConfig, ConfigEnvelope, ProjectConfig, ProjectInput, ProjectStatus};
 use storage::ConfigStore;
 use tauri::{ipc::Channel, AppHandle, Manager, State};
+use sftp::{RemoteEntry, SftpManager, SftpOpened, TransferEvent};
 use ssh::{connect::ConnectErrorPayload, pool::SessionPool};
 use terminal::{TerminalEvent, TerminalManager};
 use tunnel::TunnelManager;
@@ -18,6 +20,7 @@ struct AppState {
     manager: Arc<TunnelManager>,
     pool: Arc<SessionPool>,
     terminals: Arc<TerminalManager>,
+    sftp: Arc<SftpManager>,
 }
 
 fn state_error() -> String {
@@ -244,6 +247,118 @@ async fn terminal_close(state: State<'_, AppState>, session_id: String) -> Resul
     Ok(())
 }
 
+/// 프로젝트 Bastion에 SFTP 세션을 연다. 호스트 키 처리는 `terminal_open`과 같다.
+#[tauri::command]
+async fn sftp_open(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<SftpOpened, ConnectErrorPayload> {
+    let handle = state
+        .pool
+        .acquire(&state.store, &project_id)
+        .await
+        .map_err(ConnectErrorPayload::from)?;
+    state.sftp.open(handle).await.map_err(other_error)
+}
+
+#[tauri::command]
+async fn sftp_list(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<Vec<RemoteEntry>, String> {
+    state
+        .sftp
+        .list(&session_id, &path)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn sftp_mkdir(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<(), String> {
+    state
+        .sftp
+        .mkdir(&session_id, &path)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn sftp_rename(
+    state: State<'_, AppState>,
+    session_id: String,
+    from: String,
+    to: String,
+) -> Result<(), String> {
+    state
+        .sftp
+        .rename(&session_id, &from, &to)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn sftp_remove(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    is_dir: bool,
+) -> Result<(), String> {
+    state
+        .sftp
+        .remove(&session_id, &path, is_dir)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn sftp_download(
+    state: State<'_, AppState>,
+    session_id: String,
+    remote_path: String,
+    local_path: String,
+    overwrite: bool,
+    on_event: Channel<TransferEvent>,
+) -> Result<String, String> {
+    state
+        .sftp
+        .download(&session_id, remote_path, local_path, overwrite, on_event)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn sftp_upload(
+    state: State<'_, AppState>,
+    session_id: String,
+    local_path: String,
+    remote_path: String,
+    overwrite: bool,
+    on_event: Channel<TransferEvent>,
+) -> Result<String, String> {
+    state
+        .sftp
+        .upload(&session_id, local_path, remote_path, overwrite, on_event)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn sftp_cancel(state: State<'_, AppState>, transfer_id: String) -> Result<(), String> {
+    state.sftp.cancel(&transfer_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn sftp_close(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    state.sftp.close(&session_id).await;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -257,6 +372,7 @@ pub fn run() {
                 manager: Arc::new(TunnelManager::new()),
                 pool: Arc::new(SessionPool::new()),
                 terminals: Arc::new(TerminalManager::new()),
+                sftp: Arc::new(SftpManager::new()),
             });
             Ok(())
         })
@@ -274,7 +390,16 @@ pub fn run() {
             terminal_open,
             terminal_write,
             terminal_resize,
-            terminal_close
+            terminal_close,
+            sftp_open,
+            sftp_list,
+            sftp_mkdir,
+            sftp_rename,
+            sftp_remove,
+            sftp_download,
+            sftp_upload,
+            sftp_cancel,
+            sftp_close
         ])
         .build(tauri::generate_context!())
         .expect("error while building Tauri application")
