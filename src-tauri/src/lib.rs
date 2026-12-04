@@ -1,20 +1,23 @@
 mod model;
 mod ssh;
 mod storage;
+mod terminal;
 mod tunnel;
 
 use std::{path::PathBuf, sync::{Arc, Mutex}};
 
 use model::{AppConfig, ConfigEnvelope, ProjectConfig, ProjectInput, ProjectStatus};
 use storage::ConfigStore;
-use tauri::{AppHandle, Manager, State};
-use ssh::pool::SessionPool;
+use tauri::{ipc::Channel, AppHandle, Manager, State};
+use ssh::{connect::ConnectErrorPayload, pool::SessionPool};
+use terminal::{TerminalEvent, TerminalManager};
 use tunnel::TunnelManager;
 
 struct AppState {
     store: Arc<Mutex<ConfigStore>>,
     manager: Arc<TunnelManager>,
     pool: Arc<SessionPool>,
+    terminals: Arc<TerminalManager>,
 }
 
 fn state_error() -> String {
@@ -180,6 +183,67 @@ async fn reset_host_key(
         .map_err(|error| error.to_string())
 }
 
+fn other_error(error: impl std::fmt::Display) -> ConnectErrorPayload {
+    ConnectErrorPayload::Other {
+        message: format!("{error:#}"),
+    }
+}
+
+/// 프로젝트 Bastion에 셸을 연다. 호스트 키가 확인되지 않았으면 `hostKeyUnknown` 오류가 나며,
+/// 사용자가 지문을 확인해 `trust_host_key`를 호출한 뒤 다시 호출하면 된다.
+#[tauri::command]
+async fn terminal_open(
+    state: State<'_, AppState>,
+    project_id: String,
+    cols: u32,
+    rows: u32,
+    on_event: Channel<TerminalEvent>,
+) -> Result<String, ConnectErrorPayload> {
+    let handle = state
+        .pool
+        .acquire(&state.store, &project_id)
+        .await
+        .map_err(ConnectErrorPayload::from)?;
+    state
+        .terminals
+        .open(handle, cols, rows, on_event)
+        .await
+        .map_err(other_error)
+}
+
+#[tauri::command]
+async fn terminal_write(
+    state: State<'_, AppState>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    state
+        .terminals
+        .write(&session_id, data.into_bytes())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn terminal_resize(
+    state: State<'_, AppState>,
+    session_id: String,
+    cols: u32,
+    rows: u32,
+) -> Result<(), String> {
+    state
+        .terminals
+        .resize(&session_id, cols, rows)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn terminal_close(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    state.terminals.close(&session_id).await;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -192,6 +256,7 @@ pub fn run() {
                 store: Arc::new(Mutex::new(store)),
                 manager: Arc::new(TunnelManager::new()),
                 pool: Arc::new(SessionPool::new()),
+                terminals: Arc::new(TerminalManager::new()),
             });
             Ok(())
         })
@@ -205,7 +270,11 @@ pub fn run() {
             export_config,
             import_config,
             trust_host_key,
-            reset_host_key
+            reset_host_key,
+            terminal_open,
+            terminal_write,
+            terminal_resize,
+            terminal_close
         ])
         .build(tauri::generate_context!())
         .expect("error while building Tauri application")
