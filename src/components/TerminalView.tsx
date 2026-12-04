@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -45,6 +46,12 @@ function TerminalPane({ projectId, host, visible }: PaneProps) {
       scrollback: 5000,
       fontFamily: 'ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace',
       theme: { background: "#08101d", foreground: "#edf3fc" },
+      // 원격이 보내는 OSC 8 링크는 기본 처리기(confirm + window.open) 대신 http(s)만 시스템 브라우저로 연다.
+      linkHandler: {
+        activate: (_event, uri) => {
+          if (/^https?:\/\//i.test(uri)) openUrl(uri).catch(() => undefined);
+        },
+      },
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -85,6 +92,8 @@ function TerminalPane({ projectId, host, visible }: PaneProps) {
         }
         sessionId = id;
         setState("open");
+        // 연결하는 동안 바뀐 크기는 sessionId가 없어서 버려졌으므로 지금 한 번 맞춘다.
+        invoke("terminal_resize", { sessionId: id, cols: term.cols, rows: term.rows }).catch(() => undefined);
         pendingInput.splice(0).forEach(write);
         term.focus();
       })

@@ -144,6 +144,32 @@ async fn host_key_terminal_and_sftp_against_real_server() {
         assert!(events.iter().any(|e| matches!(e, TerminalEvent::Exit { code: 3 })), "종료 코드 3");
     }
 
+    // 4-1) 16MB 붙여넣기(수정 전 코드는 여기서 교착된다): 쓰기가 막혀도 읽기가 계속 소비돼야 연결이 교착되지 않는다.
+    let (channel, paste_events) = collector::<TerminalEvent>();
+    let paste_session = terminals.open(Arc::clone(&handle), 80, 24, channel).await.unwrap();
+    let line = format!("{}\n", "x".repeat(63));
+    let large_paste = line.repeat(16 * 1024 * 1024 / line.len());
+    terminals.write(&paste_session, b"cat > /dev/null\n".to_vec()).await.unwrap();
+    terminals.write(&paste_session, large_paste.clone().into_bytes()).await.unwrap();
+    terminals.write(&paste_session, b"\x04echo paste-done; exit\n".to_vec()).await.unwrap();
+    wait_for(&paste_events, |e| e.iter().any(|x| matches!(x, TerminalEvent::Closed { .. })), "대량 붙여넣기 후 종료").await;
+    {
+        let events = paste_events.lock().unwrap();
+        let mut echoed = 0usize;
+        let mut done = false;
+        for event in events.iter() {
+            if let TerminalEvent::Data { data } = event {
+                let bytes = STANDARD.decode(data).unwrap();
+                echoed += bytes.len();
+                done |= String::from_utf8_lossy(&bytes).contains("paste-done");
+            }
+        }
+        assert!(done, "붙여넣기 뒤에도 셸이 응답해야 한다 (에코 {echoed}바이트)");
+        assert!(echoed >= large_paste.len(), "에코가 입력 크기만큼 와야 한다: {echoed}");
+    }
+    // 교착되지 않았다면 같은 연결에서 새 채널도 바로 열린다.
+    assert!(!handle.is_closed());
+
     // 5) SFTP: 목록, mkdir, 업로드, 다운로드(무결성), 이름 변경, 삭제.
     let sftp = Arc::new(SftpManager::new());
     let opened = sftp.open(Arc::clone(&handle)).await.unwrap();
@@ -180,6 +206,21 @@ async fn host_key_terminal_and_sftp_against_real_server() {
     assert!(down_events.lock().unwrap().iter().any(|e| matches!(e, TransferEvent::Completed)), "다운로드 실패: {:?}", down_events.lock().unwrap());
     assert_eq!(std::fs::read(&local_dst).unwrap(), payload, "다운로드한 내용이 같아야 한다");
     assert!(!dir.join("dst.bin.part").exists(), ".part 파일이 남으면 안 된다");
+
+    // 덮어쓰기 업로드: 내용이 바뀌고 임시 파일이 남지 않는다.
+    let payload2: Vec<u8> = payload.iter().map(|byte| byte.wrapping_add(1)).collect();
+    std::fs::write(&local_src, &payload2).unwrap();
+    let (channel, ow_events) = collector::<TransferEvent>();
+    sftp.upload(&opened.session_id, local_src.to_string_lossy().into(), remote_file.clone(), true, channel).await.unwrap();
+    wait_for(&ow_events, |e| e.iter().any(|x| matches!(x, TransferEvent::Completed | TransferEvent::Failed { .. })), "덮어쓰기 업로드").await;
+    assert!(ow_events.lock().unwrap().iter().any(|e| matches!(e, TransferEvent::Completed)), "덮어쓰기 실패: {:?}", ow_events.lock().unwrap());
+    let local_dst2 = dir.join("dst2.bin");
+    let (channel, down2_events) = collector::<TransferEvent>();
+    sftp.download(&opened.session_id, remote_file.clone(), local_dst2.to_string_lossy().into(), false, channel).await.unwrap();
+    wait_for(&down2_events, |e| e.iter().any(|x| matches!(x, TransferEvent::Completed | TransferEvent::Failed { .. })), "덮어쓴 파일 다운로드").await;
+    assert_eq!(std::fs::read(&local_dst2).unwrap(), payload2, "덮어쓴 내용이어야 한다");
+    let names: Vec<String> = sftp.list(&opened.session_id, &work).await.unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(names, vec!["file.bin".to_string()], "임시 파일이 남았다: {names:?}");
 
     // 취소: 큰 파일 업로드를 시작하자마자 취소하면 최종 파일도 .part도 남지 않는다.
     let big = dir.join("big.bin");

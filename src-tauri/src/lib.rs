@@ -39,16 +39,42 @@ fn load_config(state: State<'_, AppState>) -> Result<ConfigEnvelope, String> {
 }
 
 #[tauri::command]
-fn save_project(
+async fn save_project(
     state: State<'_, AppState>,
     project: ProjectInput,
 ) -> Result<ProjectConfig, String> {
-    state
+    let before = if project.id.trim().is_empty() {
+        None
+    } else {
+        state
+            .store
+            .lock()
+            .map_err(|_| state_error())?
+            .project(&project.id)
+    };
+    let new_secret = project.password.as_deref().is_some_and(|value| !value.is_empty())
+        || project.pem_passphrase.as_deref().is_some_and(|value| !value.is_empty());
+    let saved = state
         .store
         .lock()
         .map_err(|_| state_error())?
         .save_project(project)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    // 접속 대상이나 인증 정보가 바뀌었다면 풀에 남은 연결은 이전 설정의 것이다.
+    // 그대로 두면 화면의 설정과 실제로 접속한 서버가 달라진다.
+    if let Some(before) = before {
+        let (old, new) = (&before.bastion, &saved.bastion);
+        let changed = old.host != new.host
+            || old.port != new.port
+            || old.username != new.username
+            || old.auth_type != new.auth_type
+            || old.pem_path != new.pem_path
+            || new_secret;
+        if changed {
+            state.pool.close_project(&saved.id).await;
+        }
+    }
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -409,7 +435,10 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 if let Some(state) = app.try_state::<AppState>() {
                     let pool = Arc::clone(&state.pool);
-                    tauri::async_runtime::block_on(async move { pool.close_all().await });
+                    tauri::async_runtime::block_on(async move {
+                        // 응답 없는 서버 때문에 앱 종료가 멈추지 않도록 시간을 제한한다.
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), pool.close_all()).await;
+                    });
                 }
             }
         });

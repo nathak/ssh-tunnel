@@ -51,21 +51,27 @@ export function SftpView({ projectId, host, visible }: Props) {
   const cwdRef = useRef("");
   const sessionRef = useRef<string | null>(null);
 
+  // 빠르게 이동하거나 재연결할 때 늦게 도착한 이전 응답이 현재 위치를 덮어쓰지 않도록 요청 번호로 거른다.
+  const requestRef = useRef(0);
+
   const list = useCallback(async (session: string, path: string) => {
+    const request = ++requestRef.current;
     setLoading(true);
     setMessage("");
     try {
       const result = await invoke<RemoteEntry[]>("sftp_list", { sessionId: session, path });
+      if (request !== requestRef.current) return;
       setEntries(result);
       setSelected(null);
       setCwd(path);
       cwdRef.current = path;
       setPathInput(path);
     } catch (error) {
+      if (request !== requestRef.current) return;
       setMessage(errorText(error));
       setPathInput(cwdRef.current);
     } finally {
-      setLoading(false);
+      if (request === requestRef.current) setLoading(false);
     }
   }, []);
 
@@ -98,6 +104,7 @@ export function SftpView({ projectId, host, visible }: Props) {
 
     return () => {
       cancelled = true;
+      requestRef.current += 1;
       sessionRef.current = null;
       if (opened) invoke("sftp_close", { sessionId: opened }).catch(() => undefined);
     };

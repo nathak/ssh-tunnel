@@ -12,6 +12,7 @@ use tauri::ipc::Channel;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::Mutex,
+    time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -19,6 +20,7 @@ use crate::ssh::pool::SshHandle;
 
 const CHUNK_BYTES: usize = 128 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Serialize, Clone, Copy, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -78,16 +80,17 @@ pub struct SftpManager {
 }
 
 async fn open_sftp(handle: &SshHandle) -> Result<SftpSession> {
-    let channel = handle
-        .channel_open_session()
+    let channel = timeout(OPEN_TIMEOUT, handle.channel_open_session())
         .await
+        .context("SFTP 채널 열기가 시간 초과되었습니다")?
         .context("SFTP 채널을 열지 못했습니다")?;
-    channel
-        .request_subsystem(true, "sftp")
+    timeout(OPEN_TIMEOUT, channel.request_subsystem(true, "sftp"))
         .await
+        .context("SFTP 요청이 시간 초과되었습니다")?
         .context("서버가 SFTP를 지원하지 않습니다")?;
-    SftpSession::new(channel.into_stream())
+    timeout(OPEN_TIMEOUT, SftpSession::new(channel.into_stream()))
         .await
+        .context("SFTP 세션 시작이 시간 초과되었습니다")?
         .context("SFTP 세션을 시작하지 못했습니다")
 }
 
@@ -291,10 +294,45 @@ enum Outcome {
     Cancelled,
 }
 
-fn part_path(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".part");
-    PathBuf::from(name)
+/// 같은 폴더에 만드는 고유한 임시 파일 경로. `<이름>.part`처럼 예측 가능한 이름을 쓰면
+/// 사용자의 실제 파일을 잘라 버리거나 지울 수 있다.
+fn local_part_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = format!(".{name}.{}.part", uuid::Uuid::new_v4().simple());
+    path.with_file_name(temp)
+}
+
+fn remote_sibling(path: &str, suffix: &str) -> String {
+    let unique = uuid::Uuid::new_v4().simple();
+    match path.rsplit_once('/') {
+        Some((dir, name)) => format!("{dir}/.{name}.{unique}.{suffix}"),
+        None => format!(".{path}.{unique}.{suffix}"),
+    }
+}
+
+/// 원격의 기존 파일을 안전하게 `part`로 교체한다. 실패하면 원본이 그대로 남는다.
+async fn replace_remote(sftp: &SftpSession, part: &str, remote: &str) -> Result<()> {
+    // posix-rename은 대상을 원자적으로 덮어쓴다. 서버가 지원하지 않을 때만 대체 경로를 쓴다.
+    if sftp.posix_rename(part, remote).await? {
+        return Ok(());
+    }
+    let backup = remote_sibling(remote, "bak");
+    sftp.rename(remote, backup.as_str())
+        .await
+        .context("기존 원격 파일을 옮기지 못했습니다")?;
+    match sftp.rename(part, remote).await {
+        Ok(()) => {
+            let _ = sftp.remove_file(backup.as_str()).await;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = sftp.rename(backup.as_str(), remote).await;
+            Err(error).context("업로드한 파일로 교체하지 못해 원본을 복구했습니다")
+        }
+    }
 }
 
 async fn download_file(
@@ -327,7 +365,7 @@ async fn download_inner(
         .with_context(|| format!("원격 파일을 열 수 없습니다: {remote}"))?;
     let total = source.metadata().await.map(|m| m.len()).unwrap_or(0);
 
-    let part = part_path(local);
+    let part = local_part_path(local);
     let mut target = tokio::fs::File::create(&part)
         .await
         .with_context(|| format!("로컬 파일을 만들 수 없습니다: {}", part.display()))?;
@@ -345,11 +383,14 @@ async fn download_inner(
 
     match outcome {
         Ok(Outcome::Completed) => {
-            // Windows에서는 대상이 있으면 rename이 실패하므로 덮어쓰기 때는 먼저 지운다.
-            let _ = tokio::fs::remove_file(local).await;
-            tokio::fs::rename(&part, local)
-                .await
-                .with_context(|| format!("다운로드한 파일 이름을 바꾸지 못했습니다: {}", local.display()))?;
+            // std의 rename은 Windows에서도 기존 파일을 덮어쓰므로 먼저 지울 필요가 없다.
+            // 지우고 rename이 실패하면 원본을 잃는다.
+            if let Err(error) = tokio::fs::rename(&part, local).await {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(error).with_context(|| {
+                    format!("다운로드한 파일 이름을 바꾸지 못했습니다: {}", local.display())
+                });
+            }
             Ok(Outcome::Completed)
         }
         other => {
@@ -390,7 +431,7 @@ async fn upload_inner(
         .with_context(|| format!("로컬 파일을 열 수 없습니다: {}", local.display()))?;
     let total = source.metadata().await?.len();
 
-    let part = format!("{remote}.part");
+    let part = remote_sibling(remote, "part");
     let mut target = sftp
         .create(part.as_str())
         .await
@@ -408,12 +449,17 @@ async fn upload_inner(
 
     match outcome {
         Ok(Outcome::Completed) => {
-            if exists {
-                let _ = sftp.remove_file(remote).await;
+            let renamed = if exists {
+                replace_remote(sftp, &part, remote).await
+            } else {
+                sftp.rename(part.as_str(), remote)
+                    .await
+                    .with_context(|| format!("업로드한 파일 이름을 바꾸지 못했습니다: {remote}"))
+            };
+            if let Err(error) = renamed {
+                let _ = sftp.remove_file(part.as_str()).await;
+                return Err(error);
             }
-            sftp.rename(part.as_str(), remote)
-                .await
-                .with_context(|| format!("업로드한 파일 이름을 바꾸지 못했습니다: {remote}"))?;
             Ok(Outcome::Completed)
         }
         other => {

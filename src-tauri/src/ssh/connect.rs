@@ -1,6 +1,7 @@
 use std::{
     fmt,
     sync::{Arc, Mutex as StdMutex},
+    time::Duration,
 };
 
 use anyhow::Context;
@@ -11,6 +12,10 @@ use russh::{
 };
 
 use crate::{model::AuthType, storage::ConfigStore};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const KEEPALIVE_MAX: usize = 3;
 
 /// 저장된 호스트 키 지문이 없을 때 어떻게 처리할지 정한다.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -175,11 +180,26 @@ pub async fn connect_authenticated(
         policy,
         observed_fingerprint: Arc::clone(&observed),
     };
-    let config = Arc::new(client::Config::default());
+    // 기본 설정에는 keepalive가 없어서 절전이나 NAT 만료로 반쯤 끊긴 연결이 `is_closed()`에
+    // 잡히지 않고 풀이 죽은 핸들을 계속 돌려준다. 45초 안에 응답이 없으면 연결을 닫는다.
+    let config = Arc::new(client::Config {
+        keepalive_interval: Some(KEEPALIVE_INTERVAL),
+        keepalive_max: KEEPALIVE_MAX,
+        ..Default::default()
+    });
     let address = (bastion.host.as_str(), bastion.port);
-    let mut session = match client::connect(config, address, handler).await {
-        Ok(session) => session,
-        Err(error) => {
+    let connected = tokio::time::timeout(CONNECT_TIMEOUT, client::connect(config, address, handler)).await;
+    let mut session = match connected {
+        Err(_) => {
+            return Err(anyhow::anyhow!(
+                "Bastion SSH 연결이 시간 초과되었습니다: {}:{}",
+                address.0,
+                address.1
+            )
+            .into())
+        }
+        Ok(Ok(session)) => session,
+        Ok(Err(error)) => {
             let seen = observed.lock().ok().and_then(|value| value.clone());
             if let Some(rejection) = classify_rejection(
                 bastion.host_key_fingerprint.as_deref(),
