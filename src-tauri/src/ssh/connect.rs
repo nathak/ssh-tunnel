@@ -4,6 +4,7 @@ use std::{
 };
 
 use anyhow::Context;
+use serde::Serialize;
 use russh::{
     client::{self, Handle, Handler},
     keys::{load_secret_key, PrivateKeyWithHashAlg, PublicKey},
@@ -36,6 +37,33 @@ impl ConnectError {
             self,
             Self::HostKeyUnknown { .. } | Self::HostKeyMismatch { .. }
         )
+    }
+}
+
+/// 프론트로 보내는 연결 오류. `kind`로 지문 확인 창을 띄울지 가린다.
+#[derive(Serialize, Debug)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ConnectErrorPayload {
+    #[serde(rename_all = "camelCase")]
+    HostKeyUnknown { fingerprint: String, message: String },
+    #[serde(rename_all = "camelCase")]
+    HostKeyMismatch { expected: String, got: String, message: String },
+    #[serde(rename_all = "camelCase")]
+    Other { message: String },
+}
+
+impl From<ConnectError> for ConnectErrorPayload {
+    fn from(error: ConnectError) -> Self {
+        let message = error.to_string();
+        match error {
+            ConnectError::HostKeyUnknown { fingerprint } => {
+                Self::HostKeyUnknown { fingerprint, message }
+            }
+            ConnectError::HostKeyMismatch { expected, got } => {
+                Self::HostKeyMismatch { expected, got, message }
+            }
+            ConnectError::Other(_) => Self::Other { message },
+        }
     }
 }
 

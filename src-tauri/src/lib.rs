@@ -8,11 +8,13 @@ use std::{path::PathBuf, sync::{Arc, Mutex}};
 use model::{AppConfig, ConfigEnvelope, ProjectConfig, ProjectInput, ProjectStatus};
 use storage::ConfigStore;
 use tauri::{AppHandle, Manager, State};
+use ssh::pool::SessionPool;
 use tunnel::TunnelManager;
 
 struct AppState {
     store: Arc<Mutex<ConfigStore>>,
     manager: Arc<TunnelManager>,
+    pool: Arc<SessionPool>,
 }
 
 fn state_error() -> String {
@@ -48,6 +50,7 @@ async fn delete_project(
     project_id: String,
 ) -> Result<(), String> {
     state.manager.stop(&app, &project_id).await;
+    state.pool.close_project(&project_id).await;
     state
         .store
         .lock()
@@ -126,6 +129,7 @@ async fn import_config(
         .collect::<Vec<_>>();
     for project_id in project_ids {
         state.manager.stop(&app, &project_id).await;
+        state.pool.close_project(&project_id).await;
     }
     state
         .store
@@ -167,6 +171,7 @@ async fn reset_host_key(
 ) -> Result<(), String> {
     // 고정 해제 후 실행 중인 터널이 자동으로 새 지문을 받아들이지 않도록 먼저 멈춘다.
     state.manager.stop(&app, &project_id).await;
+    state.pool.close_project(&project_id).await;
     state
         .store
         .lock()
@@ -186,6 +191,7 @@ pub fn run() {
             app.manage(AppState {
                 store: Arc::new(Mutex::new(store)),
                 manager: Arc::new(TunnelManager::new()),
+                pool: Arc::new(SessionPool::new()),
             });
             Ok(())
         })
@@ -201,6 +207,14 @@ pub fn run() {
             trust_host_key,
             reset_host_key
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building Tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<AppState>() {
+                    let pool = Arc::clone(&state.pool);
+                    tauri::async_runtime::block_on(async move { pool.close_all().await });
+                }
+            }
+        });
 }
