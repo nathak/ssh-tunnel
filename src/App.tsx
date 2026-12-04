@@ -6,9 +6,10 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { SftpView } from "./components/SftpView";
 import { TerminalTab } from "./components/TerminalView";
+import { TargetCredentialsDialog } from "./components/TargetCredentialsDialog";
 import { WorkTabs } from "./components/WorkTabs";
 import { sameTarget } from "./api";
-import type { SessionTarget, TabKind, WorkTab } from "./api";
+import type { SessionTarget, TabKind, TargetSsh, WorkTab } from "./api";
 import "./App.css";
 import "./session.css";
 
@@ -33,6 +34,8 @@ interface TunnelConfig {
   remoteHost: string;
   remotePort: number;
   enabled: boolean;
+  /** 서버가 관리한다. 저장 시 입력값은 무시되고 save_tunnel_ssh로만 바뀐다. */
+  ssh?: TargetSsh | null;
 }
 
 export interface ProjectConfig {
@@ -111,6 +114,8 @@ function App() {
   // 프로젝트별로 사용자가 연 터미널/SFTP 탭. 모든 탭을 마운트해 두므로 탭을 바꿔도 세션이 유지된다.
   const [tabs, setTabs] = useState<Record<string, WorkTab[]>>({});
   const [activeTab, setActiveTab] = useState<Record<string, string>>({});
+  // 대상 서버 접속 정보를 물어보는 중인 터널.
+  const [credDialog, setCredDialog] = useState<{ kind: TabKind; tunnelId: string } | null>(null);
 
   const status = selectedId ? statuses[selectedId] : undefined;
   const running = status && ["connecting", "connected", "retrying"].includes(status.state);
@@ -149,8 +154,17 @@ function App() {
   const current = selectedTabs.some((tab) => tab.id === activeTab[selectedId]) ? activeTab[selectedId] : "tunnel";
 
   // 클릭 핸들러에서만 부른다. 상태 업데이터 안에서 다른 상태를 바꾸지 않는다(StrictMode는 업데이터를 두 번 실행한다).
-  const openTab = (kind: TabKind, target: SessionTarget) => {
+  const openTab = (kind: TabKind, target: SessionTarget, secret?: string, skipCredentials = false) => {
     if (!selectedId) return;
+    if (target.type === "tunnel" && !skipCredentials) {
+      const saved = projects.find((project) => project.id === selectedId)?.tunnels.find((tunnel) => tunnel.id === target.tunnelId);
+      const ssh = saved?.ssh;
+      // 접속 정보가 없거나, 비밀번호 방식인데 저장된 비밀번호가 없으면 먼저 물어본다.
+      if (!ssh || (ssh.authType === "password" && !ssh.hasSecret)) {
+        setCredDialog({ kind, tunnelId: target.tunnelId });
+        return;
+      }
+    }
     const list = tabs[selectedId] ?? [];
     const existing = list.find((tab) => tab.kind === kind && sameTarget(tab.target, target));
     // SFTP는 같은 대상의 탭이 있으면 새로 만들지 않고 그 탭으로 이동한다.
@@ -159,7 +173,7 @@ function App() {
       return;
     }
     const seq = list.filter((tab) => tab.kind === kind && sameTarget(tab.target, target)).reduce((max, tab) => Math.max(max, tab.seq), 0) + 1;
-    const tab: WorkTab = { id: crypto.randomUUID(), kind, target, seq };
+    const tab: WorkTab = { id: crypto.randomUUID(), kind, target, seq, secret };
     setTabs((state) => ({ ...state, [selectedId]: [...(state[selectedId] ?? []), tab] }));
     setActiveTab((state) => ({ ...state, [selectedId]: tab.id }));
   };
@@ -340,11 +354,14 @@ function App() {
         )}
 
         {Object.entries(tabs).flatMap(([projectId, list]) => list.map((tab) => {
-          const host = projects.find((project) => project.id === projectId)?.bastion.host ?? "";
+          const project = projects.find((item) => item.id === projectId);
+          const target = tab.target;
+          const tunnel = target.type === "tunnel" ? project?.tunnels.find((item) => item.id === target.tunnelId) : undefined;
+          const host = tunnel ? `${tunnel.remoteHost}:${tunnel.remotePort}` : project?.bastion.host ?? "";
           const visible = selectedId === projectId && activeTab[projectId] === tab.id;
           return tab.kind === "ssh"
-            ? <TerminalTab key={tab.id} projectId={projectId} host={host} visible={visible} />
-            : <SftpView key={tab.id} projectId={projectId} host={host} visible={visible} />;
+            ? <TerminalTab key={tab.id} projectId={projectId} target={target} secret={tab.secret} host={host} visible={visible} />
+            : <SftpView key={tab.id} projectId={projectId} target={target} secret={tab.secret} host={host} visible={visible} />;
         }))}
 
         <div className={`content ${current === "tunnel" || !selectedId ? "" : "hidden"}`}>
@@ -368,13 +385,19 @@ function App() {
           <section className="panel">
             <div className="panel-title"><div><span className="section-icon">⇢</span><div><h2>로컬 포트 포워딩</h2><p>이 프로젝트에서 함께 연결할 대상들을 설정합니다.</p></div></div><button className="secondary small" onClick={() => setDraft({ ...draft, tunnels: [...draft.tunnels, newTunnel()] })}>＋ 터널 추가</button></div>
             <div className="tunnel-table">
-              <div className="tunnel-head"><span>사용</span><span>터널 이름</span><span>로컬 바인딩</span><span>대상 호스트</span><span>대상 포트</span><span /></div>
+              <div className="tunnel-head"><span>사용</span><span>터널 이름</span><span>로컬 바인딩</span><span>대상 호스트</span><span>대상 포트</span><span>접속</span><span /></div>
               {draft.tunnels.map((tunnel, index) => <div className="tunnel-row" key={tunnel.id}>
                 <label className="switch"><input type="checkbox" checked={tunnel.enabled} onChange={(e) => updateTunnel(index, "enabled", e.target.checked)} /><span /></label>
                 <input value={tunnel.name} onChange={(e) => updateTunnel(index, "name", e.target.value)} />
                 <div className="binding"><input value={tunnel.localHost} onChange={(e) => updateTunnel(index, "localHost", e.target.value)} /><span>:</span><NumberInput value={tunnel.localPort} onChange={(value) => updateTunnel(index, "localPort", value)} /></div>
                 <input value={tunnel.remoteHost} placeholder="10.0.12.70 또는 RDS 엔드포인트" onChange={(e) => updateTunnel(index, "remoteHost", e.target.value)} />
                 <NumberInput value={tunnel.remotePort} onChange={(value) => updateTunnel(index, "remotePort", value)} />
+                <TunnelOpenButtons
+                  saved={projects.find((project) => project.id === selectedId)?.tunnels.find((item) => item.id === tunnel.id)}
+                  draftTunnel={tunnel}
+                  onOpen={(kind) => openTab(kind, { type: "tunnel", tunnelId: tunnel.id })}
+                  onEdit={() => setCredDialog({ kind: "ssh", tunnelId: tunnel.id })}
+                />
                 <button className="remove-button" title="터널 삭제" onClick={() => setDraft({ ...draft, tunnels: draft.tunnels.filter((_, i) => i !== index) })}>×</button>
               </div>)}
               {!draft.tunnels.length && <div className="empty-table">등록된 터널이 없습니다.</div>}
@@ -390,6 +413,23 @@ function App() {
         </div>
       </main>
 
+      {credDialog && selectedId && (() => {
+        const project = projects.find((item) => item.id === selectedId);
+        return project ? (
+          <TargetCredentialsDialog
+            project={project}
+            tunnelId={credDialog.tunnelId}
+            onCancel={() => setCredDialog(null)}
+            onDone={(saved, secret) => {
+              setProjects((list) => list.map((item) => item.id === saved.id ? saved : item));
+              const request = credDialog;
+              setCredDialog(null);
+              openTab(request.kind, { type: "tunnel", tunnelId: request.tunnelId }, secret, true);
+            }}
+          />
+        ) : null;
+      })()}
+
       {infoOpen && <div className="modal-backdrop" role="presentation" onMouseDown={() => setInfoOpen(false)}>
         <section className="about-modal" role="dialog" aria-modal="true" aria-labelledby="about-title" onMouseDown={(event) => event.stopPropagation()}>
           <button className="modal-close" onClick={() => setInfoOpen(false)} aria-label="닫기">×</button>
@@ -404,6 +444,24 @@ function App() {
           <div className="about-footer">© {new Date().getFullYear()} Hotkkangs. All rights reserved.</div>
         </section>
       </div>}
+    </div>
+  );
+}
+
+/** 터널 행의 SSH/SFTP 버튼. 저장된 터널에서만, 대상 주소를 고치는 중이 아닐 때만 쓸 수 있다. */
+function TunnelOpenButtons({ saved, draftTunnel, onOpen, onEdit }: {
+  saved?: TunnelConfig;
+  draftTunnel: TunnelConfig;
+  onOpen: (kind: TabKind) => void;
+  onEdit: () => void;
+}) {
+  const unsaved = !saved || saved.remoteHost !== draftTunnel.remoteHost || saved.remotePort !== draftTunnel.remotePort;
+  const reason = unsaved ? "설정을 저장한 뒤 사용할 수 있습니다" : undefined;
+  return (
+    <div className="row-actions">
+      <button className="quick-button" disabled={unsaved} title={reason ?? "대상 서버 SSH 터미널 열기"} onClick={() => onOpen("ssh")}><span>&gt;_</span></button>
+      <button className="quick-button" disabled={unsaved} title={reason ?? "대상 서버 파일(SFTP) 열기"} onClick={() => onOpen("sftp")}><span>📁</span></button>
+      <button className="quick-button" disabled={unsaved} title={reason ?? "접속 정보 변경"} onClick={onEdit}><span>⚙</span></button>
     </div>
   );
 }

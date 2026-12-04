@@ -35,6 +35,7 @@ export function WorkTabs({ project, tabs, activeId, onSelect, onClose, onOpen }:
     const rect = addRef.current?.getBoundingClientRect();
     if (rect) setPickerPos({ top: rect.bottom + 6, left: Math.min(rect.left, window.innerWidth - 320) });
   };
+  const pickerTunnels = project.tunnels.map((tunnel) => ({ id: tunnel.id, name: tunnel.name, address: `${tunnel.remoteHost}:${tunnel.remotePort}` }));
   const bastionLabel = `${project.bastion.username || "user"}@${project.bastion.host || "bastion"}`;
 
   return (
@@ -53,6 +54,7 @@ export function WorkTabs({ project, tabs, activeId, onSelect, onClose, onOpen }:
         {pickerPos && (
           <TargetPicker
             position={pickerPos}
+            tunnels={pickerTunnels}
             bastionLabel={bastionLabel}
             onPick={(kind, target) => { setPickerPos(null); onOpen(kind, target); }}
             onGoTunnels={() => { setPickerPos(null); onSelect("tunnel"); }}

@@ -106,7 +106,11 @@ async fn save_tunnel_ssh(
             save_secret,
         )
         .map_err(|error| error.to_string())?;
-    state.pool.close_project(&project_id).await;
+    // 이 대상의 열린 세션만 끊는다. Bastion과 다른 대상의 터미널은 유지된다.
+    state
+        .pool
+        .close_target(&project_id, &SessionTarget::Tunnel { tunnel_id })
+        .await;
     Ok(saved)
 }
 

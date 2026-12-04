@@ -10,7 +10,7 @@ import {
   toConnectError,
   trustHostKey,
 } from "../api";
-import type { ConnectError, RemoteEntry, SftpOpened, TransferEvent } from "../api";
+import type { ConnectError, RemoteEntry, SessionTarget, SftpOpened, TransferEvent } from "../api";
 import { HostKeyPrompt } from "./HostKeyPrompt";
 
 interface TransferItem {
@@ -30,11 +30,13 @@ const errorText = (error: unknown) => (typeof error === "string" ? error : Strin
 
 interface Props {
   projectId: string;
+  target: SessionTarget;
+  secret?: string;
   host: string;
   visible: boolean;
 }
 
-export function SftpView({ projectId, host, visible }: Props) {
+export function SftpView({ projectId, target, secret, host, visible }: Props) {
   const [attempt, setAttempt] = useState(0);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [cwd, setCwd] = useState("");
@@ -84,7 +86,7 @@ export function SftpView({ projectId, host, visible }: Props) {
     setSessionId(null);
     sessionRef.current = null;
 
-    invoke<SftpOpened>("sftp_open", { projectId })
+    invoke<SftpOpened>("sftp_open", { projectId, target, secret })
       .then((result) => {
         if (cancelled) {
           invoke("sftp_close", { sessionId: result.sessionId }).catch(() => undefined);
@@ -108,7 +110,7 @@ export function SftpView({ projectId, host, visible }: Props) {
       sessionRef.current = null;
       if (opened) invoke("sftp_close", { sessionId: opened }).catch(() => undefined);
     };
-  }, [projectId, attempt, list]);
+  }, [projectId, target, secret, attempt, list]);
 
   const reconnect = () => setAttempt((value) => value + 1);
   const refresh = () => sessionId && list(sessionId, cwd);
@@ -216,8 +218,8 @@ export function SftpView({ projectId, host, visible }: Props) {
             <HostKeyPrompt
               error={connectError}
               host={host}
-              onTrust={(fingerprint) => trustHostKey(projectId, fingerprint).then(reconnect).catch((error) => setConnectError(toConnectError(error)))}
-              onReset={() => resetHostKey(projectId).then(reconnect).catch((error) => setConnectError(toConnectError(error)))}
+              onTrust={(fingerprint) => trustHostKey(projectId, fingerprint, target).then(reconnect).catch((error) => setConnectError(toConnectError(error)))}
+              onReset={() => resetHostKey(projectId, target).then(reconnect).catch((error) => setConnectError(toConnectError(error)))}
               onCancel={() => setConnectError({ kind: "other", message: "연결하지 않았습니다." })}
             />
           )}

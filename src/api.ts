@@ -2,8 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 
 /** 백엔드 `ConnectErrorPayload`. 터미널·SFTP 연결이 실패했을 때 오는 값이다. */
 export type ConnectError =
-  | { kind: "hostKeyUnknown"; fingerprint: string; message: string }
-  | { kind: "hostKeyMismatch"; expected: string; got: string; message: string }
+  | { kind: "hostKeyUnknown"; fingerprint: string; message: string; target?: SessionTarget }
+  | { kind: "hostKeyMismatch"; expected: string; got: string; message: string; target?: SessionTarget }
   | { kind: "other"; message: string };
 
 export type TerminalEvent =
@@ -40,10 +40,11 @@ export function toConnectError(error: unknown): ConnectError {
   return { kind: "other", message: typeof error === "string" ? error : String(error) };
 }
 
-export const trustHostKey = (projectId: string, fingerprint: string) =>
-  invoke<void>("trust_host_key", { projectId, fingerprint });
+export const trustHostKey = (projectId: string, fingerprint: string, target: SessionTarget) =>
+  invoke<void>("trust_host_key", { projectId, fingerprint, target });
 
-export const resetHostKey = (projectId: string) => invoke<void>("reset_host_key", { projectId });
+export const resetHostKey = (projectId: string, target: SessionTarget) =>
+  invoke<void>("reset_host_key", { projectId, target });
 
 /** 원격 경로는 항상 POSIX 방식(`/`)으로 이어 붙인다. */
 export function joinRemote(dir: string, name: string) {
@@ -83,6 +84,17 @@ export interface WorkTab {
   target: SessionTarget;
   /** 같은 종류·대상의 탭을 만들 때 정한 번호. 닫아도 다시 매기지 않아 제목이 바뀌지 않는다. */
   seq: number;
+  /** 저장하지 않기로 한 비밀번호/키 암호. 메모리에만 두고 이 탭이 닫히면 사라진다. */
+  secret?: string;
+}
+
+/** 포트포워딩 대상 서버에 접속하기 위해 저장된 정보(비밀 값은 키체인에 있다). */
+export interface TargetSsh {
+  username: string;
+  authType: "password" | "pem";
+  pemPath: string;
+  hasSecret: boolean;
+  hostKeyFingerprint?: string | null;
 }
 
 export const sameTarget = (a: SessionTarget, b: SessionTarget) =>

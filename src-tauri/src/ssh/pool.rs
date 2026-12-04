@@ -124,6 +124,18 @@ impl SessionPool {
         }
     }
 
+    /// 한 대상의 연결만 끊는다. Bastion 연결과 다른 대상의 세션은 그대로 둔다.
+    pub async fn close_target(&self, project_id: &str, target: &SessionTarget) {
+        let slot = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(project_id.to_owned(), target.clone()));
+        if let Some(slot) = slot {
+            disconnect(slot.lock().await.take()).await;
+        }
+    }
+
     pub async fn close_all(&self) {
         let slots = std::mem::take(
             &mut *self.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),

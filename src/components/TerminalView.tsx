@@ -5,7 +5,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { resetHostKey, toConnectError, trustHostKey } from "../api";
-import type { ConnectError, TerminalEvent } from "../api";
+import type { ConnectError, SessionTarget, TerminalEvent } from "../api";
 import { HostKeyPrompt } from "./HostKeyPrompt";
 
 function decodeBase64(value: string) {
@@ -17,12 +17,15 @@ function decodeBase64(value: string) {
 
 interface PaneProps {
   projectId: string;
+  target: SessionTarget;
+  /** 저장하지 않은 비밀번호/키 암호(터널 대상 접속에서만 쓴다). */
+  secret?: string;
   host: string;
   /** 보이는 동안에만 크기를 맞추고 포커스를 준다. 숨겨도 세션은 유지된다. */
   visible: boolean;
 }
 
-function TerminalPane({ projectId, host, visible }: PaneProps) {
+function TerminalPane({ projectId, target, secret, host, visible }: PaneProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -84,7 +87,7 @@ function TerminalPane({ projectId, host, visible }: PaneProps) {
       }
     };
 
-    invoke<string>("terminal_open", { projectId, cols: term.cols, rows: term.rows, onEvent: channel })
+    invoke<string>("terminal_open", { projectId, target, secret, cols: term.cols, rows: term.rows, onEvent: channel })
       .then((id) => {
         if (cancelled) {
           invoke("terminal_close", { sessionId: id }).catch(() => undefined);
@@ -150,8 +153,8 @@ function TerminalPane({ projectId, host, visible }: PaneProps) {
           <HostKeyPrompt
             error={error}
             host={host}
-            onTrust={(fingerprint) => trustHostKey(projectId, fingerprint).then(reconnect).catch((reason) => setError(toConnectError(reason)))}
-            onReset={() => resetHostKey(projectId).then(reconnect).catch((reason) => setError(toConnectError(reason)))}
+            onTrust={(fingerprint) => trustHostKey(projectId, fingerprint, target).then(reconnect).catch((reason) => setError(toConnectError(reason)))}
+            onReset={() => resetHostKey(projectId, target).then(reconnect).catch((reason) => setError(toConnectError(reason)))}
             onCancel={() => setError(null)}
           />
         </div>
@@ -164,10 +167,10 @@ function TerminalPane({ projectId, host, visible }: PaneProps) {
 }
 
 /** 탭 하나가 터미널 세션 하나다. 숨겨져도 마운트를 유지해 세션이 살아 있게 한다. */
-export function TerminalTab({ projectId, host, visible }: PaneProps) {
+export function TerminalTab({ projectId, target, secret, host, visible }: PaneProps) {
   return (
     <div className={`terminal-view ${visible ? "" : "hidden"}`}>
-      <TerminalPane projectId={projectId} host={host} visible={visible} />
+      <TerminalPane projectId={projectId} target={target} secret={secret} host={host} visible={visible} />
     </div>
   );
 }

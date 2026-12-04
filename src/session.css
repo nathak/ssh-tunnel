@@ -81,3 +81,16 @@ button.work-tab { padding: 9px 16px; font-size: 13px; font-weight: 600; }
 .name-dialog { width: 380px; padding: 20px 22px; border: 1px solid #2d4466; border-radius: 12px; background: #0e1b2c; }
 .name-dialog h3 { margin: 0 0 12px; font-size: 15px; }
 .name-dialog input { width: 100%; padding: 9px 11px; border: 1px solid #2b3b53; border-radius: 8px; color: #edf3fc; background: #08101d; }
+
+/* 대상 서버 접속 정보 */
+.cred-dialog { display: flex; flex-direction: column; gap: 10px; width: 420px; }
+.cred-dialog .field { margin: 0; }
+.cred-hint { margin: 0 0 4px; color: #8fa2bd; font-size: 12px; line-height: 1.5; }
+.cred-error { padding: 8px 10px; border: 1px solid #5a3030; border-radius: 8px; color: #ffb4b4; background: #2a1518; font-size: 12px; word-break: break-all; }
+.row-actions { display: inline-flex; gap: 4px; }
+.row-actions .quick-button { padding: 5px 8px; }
+.row-actions .quick-button:disabled { opacity: .4; cursor: not-allowed; }
+.tunnel-head, .tunnel-row { min-width: 1060px; grid-template-columns: 43px minmax(110px,.8fr) minmax(220px,1.15fr) minmax(250px,1.5fr) 90px 128px 34px; }
+.cred-dialog .check-line { display: flex; align-items: flex-start; gap: 10px; }
+.cred-dialog .check-line input { width: auto; margin-top: 3px; }
+.cred-dialog .check-line small { display: block; color: #71829d; }
