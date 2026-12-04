@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     model::{AuthType, ConnectionState, ProjectConfig, ProjectStatus, TunnelConfig},
-    ssh::connect::{connect_authenticated, ClientHandler},
+    ssh::connect::{connect_authenticated, ClientHandler, ConnectError, HostKeyPolicy},
     storage::{get_secret, ConfigStore},
 };
 
@@ -162,7 +162,12 @@ async fn run_project(
             }
             Err(error) => {
                 retry_count += 1;
-                let retrying = project.auto_reconnect && !cancel.is_cancelled();
+                // 호스트 키 문제는 재시도해도 풀리지 않고 의심스러운 서버에 계속 접속하게 된다.
+                let host_key_problem = error
+                    .downcast_ref::<ConnectError>()
+                    .is_some_and(ConnectError::is_host_key);
+                let retrying =
+                    project.auto_reconnect && !cancel.is_cancelled() && !host_key_problem;
                 manager
                     .set_status(
                         &app,
@@ -173,7 +178,7 @@ async fn run_project(
                             } else {
                                 ConnectionState::Error
                             },
-                            message: error.to_string(),
+                            message: format!("{error:#}"),
                             retry_count,
                             connected_since: None,
                         },
@@ -227,7 +232,7 @@ async fn connect_and_forward(
         listeners.push((listener, tunnel));
     }
 
-    let session = connect_authenticated(store, &project.id, secret).await?;
+    let session = connect_authenticated(store, &project.id, secret, HostKeyPolicy::AutoAccept).await?;
 
     manager
         .set_status(

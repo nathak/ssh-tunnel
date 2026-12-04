@@ -72,6 +72,10 @@ impl ConfigStore {
             }
             if existing.host != input.bastion.host || existing.port != input.bastion.port {
                 input.bastion.host_key_fingerprint = None;
+            } else {
+                // 프론트는 지문을 표시만 하고 되돌려 보낸다. 오래된 값(None)이 고정된 지문을
+                // 지우지 않도록 저장된 값을 항상 우선한다. 변경은 trust/reset 명령으로만 한다.
+                input.bastion.host_key_fingerprint = existing.host_key_fingerprint.clone();
             }
         }
 
@@ -116,6 +120,14 @@ impl ConfigStore {
     pub fn update_fingerprint(&mut self, id: &str, fingerprint: String) -> Result<()> {
         if let Some(project) = self.config.projects.iter_mut().find(|p| p.id == id) {
             project.bastion.host_key_fingerprint = Some(fingerprint);
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_fingerprint(&mut self, id: &str) -> Result<()> {
+        if let Some(project) = self.config.projects.iter_mut().find(|p| p.id == id) {
+            project.bastion.host_key_fingerprint = None;
             self.persist()?;
         }
         Ok(())

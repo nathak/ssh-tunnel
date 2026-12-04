@@ -135,6 +135,46 @@ async fn import_config(
         .map_err(|error| error.to_string())
 }
 
+/// 사용자가 화면에서 확인한 지문을 저장한다. 이미 다른 지문이 고정돼 있으면 거부하며,
+/// 바꾸려면 먼저 `reset_host_key`로 초기화해야 한다.
+#[tauri::command]
+fn trust_host_key(
+    state: State<'_, AppState>,
+    project_id: String,
+    fingerprint: String,
+) -> Result<(), String> {
+    if !fingerprint.starts_with("SHA256:") {
+        return Err("지문 형식이 올바르지 않습니다".into());
+    }
+    let mut store = state.store.lock().map_err(|_| state_error())?;
+    let project = store
+        .project(&project_id)
+        .ok_or_else(|| "프로젝트를 찾을 수 없습니다".to_string())?;
+    match project.bastion.host_key_fingerprint {
+        Some(stored) if stored == fingerprint => Ok(()),
+        Some(_) => Err("이미 다른 호스트 키가 고정되어 있습니다. 먼저 초기화하세요".into()),
+        None => store
+            .update_fingerprint(&project_id, fingerprint)
+            .map_err(|error| error.to_string()),
+    }
+}
+
+#[tauri::command]
+async fn reset_host_key(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<(), String> {
+    // 고정 해제 후 실행 중인 터널이 자동으로 새 지문을 받아들이지 않도록 먼저 멈춘다.
+    state.manager.stop(&app, &project_id).await;
+    state
+        .store
+        .lock()
+        .map_err(|_| state_error())?
+        .clear_fingerprint(&project_id)
+        .map_err(|error| error.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -157,7 +197,9 @@ pub fn run() {
             stop_project,
             get_statuses,
             export_config,
-            import_config
+            import_config,
+            trust_host_key,
+            reset_host_key
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tauri application");
