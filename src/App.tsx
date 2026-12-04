@@ -5,12 +5,14 @@ import { getVersion } from "@tauri-apps/api/app";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { SftpView } from "./components/SftpView";
-import { TerminalView } from "./components/TerminalView";
+import { TerminalTab } from "./components/TerminalView";
+import { WorkTabs } from "./components/WorkTabs";
+import { sameTarget } from "./api";
+import type { SessionTarget, TabKind, WorkTab } from "./api";
 import "./App.css";
 import "./session.css";
 
 type AuthType = "password" | "pem";
-type WorkView = "tunnel" | "terminal" | "files";
 type ConnectionState = "stopped" | "connecting" | "connected" | "retrying" | "error";
 
 interface BastionConfig {
@@ -33,7 +35,7 @@ interface TunnelConfig {
   enabled: boolean;
 }
 
-interface ProjectConfig {
+export interface ProjectConfig {
   id: string;
   name: string;
   bastion: BastionConfig;
@@ -106,10 +108,9 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [appVersion, setAppVersion] = useState("0.1.0");
-  const [view, setView] = useState<WorkView>("tunnel");
-  // 한 번 연 프로젝트의 터미널/파일 화면은 탭을 바꿔도 세션이 유지되도록 계속 마운트해 둔다.
-  const [terminalProjects, setTerminalProjects] = useState<string[]>([]);
-  const [sftpProjects, setSftpProjects] = useState<string[]>([]);
+  // 프로젝트별로 사용자가 연 터미널/SFTP 탭. 모든 탭을 마운트해 두므로 탭을 바꿔도 세션이 유지된다.
+  const [tabs, setTabs] = useState<Record<string, WorkTab[]>>({});
+  const [activeTab, setActiveTab] = useState<Record<string, string>>({});
 
   const status = selectedId ? statuses[selectedId] : undefined;
   const running = status && ["connecting", "connected", "retrying"].includes(status.state);
@@ -144,19 +145,44 @@ function App() {
     };
   }, []);
 
-  const switchView = (next: WorkView) => {
-    setView(next);
+  const selectedTabs = selectedId ? tabs[selectedId] ?? [] : [];
+  const current = selectedTabs.some((tab) => tab.id === activeTab[selectedId]) ? activeTab[selectedId] : "tunnel";
+
+  // 클릭 핸들러에서만 부른다. 상태 업데이터 안에서 다른 상태를 바꾸지 않는다(StrictMode는 업데이터를 두 번 실행한다).
+  const openTab = (kind: TabKind, target: SessionTarget) => {
     if (!selectedId) return;
-    if (next === "terminal") setTerminalProjects((current) => current.includes(selectedId) ? current : [...current, selectedId]);
-    if (next === "files") setSftpProjects((current) => current.includes(selectedId) ? current : [...current, selectedId]);
+    const list = tabs[selectedId] ?? [];
+    const existing = list.find((tab) => tab.kind === kind && sameTarget(tab.target, target));
+    // SFTP는 같은 대상의 탭이 있으면 새로 만들지 않고 그 탭으로 이동한다.
+    if (kind === "sftp" && existing) {
+      setActiveTab((state) => ({ ...state, [selectedId]: existing.id }));
+      return;
+    }
+    const seq = list.filter((tab) => tab.kind === kind && sameTarget(tab.target, target)).reduce((max, tab) => Math.max(max, tab.seq), 0) + 1;
+    const tab: WorkTab = { id: crypto.randomUUID(), kind, target, seq };
+    setTabs((state) => ({ ...state, [selectedId]: [...(state[selectedId] ?? []), tab] }));
+    setActiveTab((state) => ({ ...state, [selectedId]: tab.id }));
+  };
+
+  // 탭을 배열에서 빼면 언마운트 정리 코드가 서버 쪽 세션도 닫는다.
+  const closeTab = (id: string) => {
+    if (!selectedId) return;
+    const list = tabs[selectedId] ?? [];
+    const index = list.findIndex((tab) => tab.id === id);
+    if (index < 0) return;
+    setTabs((state) => ({ ...state, [selectedId]: (state[selectedId] ?? []).filter((tab) => tab.id !== id) }));
+    if (current === id) setActiveTab((state) => ({ ...state, [selectedId]: list[index - 1]?.id ?? "tunnel" }));
+  };
+
+  const forgetProject = (projectId: string) => {
+    setTabs((state) => Object.fromEntries(Object.entries(state).filter(([key]) => key !== projectId)));
+    setActiveTab((state) => Object.fromEntries(Object.entries(state).filter(([key]) => key !== projectId)));
   };
 
   const selectProject = (project: ProjectConfig) => {
     setSelectedId(project.id);
     setDraft(toDraft(project));
     setNotice("");
-    if (view === "terminal") setTerminalProjects((current) => current.includes(project.id) ? current : [...current, project.id]);
-    if (view === "files") setSftpProjects((current) => current.includes(project.id) ? current : [...current, project.id]);
   };
 
   const addProject = () => {
@@ -227,8 +253,7 @@ function App() {
       await invoke("delete_project", { projectId: selectedId });
       const remaining = projects.filter((project) => project.id !== selectedId);
       setProjects(remaining);
-      setTerminalProjects((current) => current.filter((id) => id !== selectedId));
-      setSftpProjects((current) => current.filter((id) => id !== selectedId));
+      forgetProject(selectedId);
       if (remaining[0]) selectProject(remaining[0]);
       else addProject();
       setNotice("프로젝트를 삭제했습니다.");
@@ -259,8 +284,8 @@ function App() {
     try {
       const config = await invoke<AppConfig>("import_config", { path });
       setProjects(config.projects);
-      setTerminalProjects([]);
-      setSftpProjects([]);
+      setTabs({});
+      setActiveTab({});
       if (config.projects[0]) selectProject(config.projects[0]); else addProject();
       setNotice("설정을 가져왔습니다. 각 프로젝트의 인증 정보를 다시 입력해 저장하세요.");
     } catch (error) { setNotice(errorText(error)); }
@@ -303,21 +328,31 @@ function App() {
           </div>
         </header>
 
-        {selectedId && <div className="view-tabs">
-          <button className={view === "tunnel" ? "active" : ""} onClick={() => switchView("tunnel")}>터널</button>
-          <button className={view === "terminal" ? "active" : ""} onClick={() => switchView("terminal")}>터미널</button>
-          <button className={view === "files" ? "active" : ""} onClick={() => switchView("files")}>파일 (SFTP)</button>
-        </div>}
+        {selectedId && projects.find((project) => project.id === selectedId) && (
+          <WorkTabs
+            project={projects.find((project) => project.id === selectedId)!}
+            tabs={selectedTabs}
+            activeId={current}
+            onSelect={(id) => setActiveTab((state) => ({ ...state, [selectedId]: id }))}
+            onClose={closeTab}
+            onOpen={openTab}
+          />
+        )}
 
-        {terminalProjects.map((id) => <TerminalView key={id} projectId={id} host={projects.find((p) => p.id === id)?.bastion.host ?? ""} visible={view === "terminal" && selectedId === id} />)}
-        {sftpProjects.map((id) => <SftpView key={id} projectId={id} host={projects.find((p) => p.id === id)?.bastion.host ?? ""} visible={view === "files" && selectedId === id} />)}
+        {Object.entries(tabs).flatMap(([projectId, list]) => list.map((tab) => {
+          const host = projects.find((project) => project.id === projectId)?.bastion.host ?? "";
+          const visible = selectedId === projectId && activeTab[projectId] === tab.id;
+          return tab.kind === "ssh"
+            ? <TerminalTab key={tab.id} projectId={projectId} host={host} visible={visible} />
+            : <SftpView key={tab.id} projectId={projectId} host={host} visible={visible} />;
+        }))}
 
-        <div className={`content ${view === "tunnel" || !selectedId ? "" : "hidden"}`}>
+        <div className={`content ${current === "tunnel" || !selectedId ? "" : "hidden"}`}>
           {notice && <div className="notice"><span>i</span>{notice}<button onClick={() => setNotice("")}>×</button></div>}
           {status?.message && status.state !== "stopped" && <div className={`runtime-message ${status.state}`}>{status.message}</div>}
 
           <section className="panel">
-            <div className="panel-title"><div><span className="section-icon">⌁</span><div><h2>Bastion 연결</h2><p>모든 터널이 공유하는 SSH 게이트웨이입니다.</p></div></div>{draft.bastion.hostKeyFingerprint && <span className="verified" title={draft.bastion.hostKeyFingerprint}>호스트 키 확인됨</span>}</div>
+            <div className="panel-title"><div><span className="section-icon">⌁</span><div><h2>Bastion 연결</h2><p>모든 터널이 공유하는 SSH 게이트웨이입니다.</p></div></div><div className="panel-actions">{selectedId && <><button className="quick-button" onClick={() => openTab("ssh", { type: "bastion" })} title="Bastion SSH 터미널 열기"><span>&gt;_</span> SSH</button><button className="quick-button" onClick={() => openTab("sftp", { type: "bastion" })} title="Bastion 파일(SFTP) 열기"><span>📁</span> SFTP</button></>}{draft.bastion.hostKeyFingerprint && <span className="verified" title={draft.bastion.hostKeyFingerprint}>호스트 키 확인됨</span>}</div></div>
             <div className="form-grid bastion-grid">
               <Field label="Bastion 호스트"><input value={draft.bastion.host} placeholder="13.125.187.123" onChange={(e) => updateBastion("host", e.target.value)} /></Field>
               <Field label="SSH 포트"><NumberInput value={draft.bastion.port} onChange={(value) => updateBastion("port", value)} /></Field>

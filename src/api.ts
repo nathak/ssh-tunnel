@@ -72,3 +72,18 @@ export function formatBytes(bytes: number) {
   }
   return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[unit]}`;
 }
+
+/** 터미널/SFTP가 접속하는 대상. Bastion이거나 포트포워딩 대상(터널)이다. */
+export type SessionTarget = { type: "bastion" } | { type: "tunnel"; tunnelId: string };
+export type TabKind = "ssh" | "sftp";
+
+export interface WorkTab {
+  id: string;
+  kind: TabKind;
+  target: SessionTarget;
+  /** 같은 종류·대상의 탭을 만들 때 정한 번호. 닫아도 다시 매기지 않아 제목이 바뀌지 않는다. */
+  seq: number;
+}
+
+export const sameTarget = (a: SessionTarget, b: SessionTarget) =>
+  a.type === b.type && (a.type === "bastion" || (b.type === "tunnel" && a.tunnelId === b.tunnelId));

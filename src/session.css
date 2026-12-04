@@ -1,9 +1,29 @@
 .hidden { display: none !important; }
 
-.view-tabs { display: flex; gap: 4px; padding: 10px 28px 0; border-bottom: 1px solid #1d2a3d; background: #0a1220; }
-.view-tabs button { padding: 9px 18px; border: 0; border-bottom: 2px solid transparent; color: #8fa2bd; background: transparent; font-size: 13px; font-weight: 600; }
-.view-tabs button:hover { color: #dce8f8; }
-.view-tabs button.active { color: #f2f6fc; border-bottom-color: #2f80ed; }
+.work-tabs { display: flex; align-items: flex-end; gap: 4px; padding: 10px 28px 0; border-bottom: 1px solid #1d2a3d; background: #0a1220; overflow-x: auto; }
+.work-tab { display: inline-flex; align-items: center; border: 0; border-bottom: 2px solid transparent; color: #8fa2bd; background: transparent; white-space: nowrap; }
+.work-tab > button { display: inline-flex; align-items: center; gap: 6px; padding: 9px 12px; border: 0; color: inherit; background: transparent; font-size: 13px; font-weight: 600; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+button.work-tab { padding: 9px 16px; font-size: 13px; font-weight: 600; }
+.work-tab:hover { color: #dce8f8; }
+.work-tab.active { color: #f2f6fc; border-bottom-color: #2f80ed; }
+.tab-icon { color: #6fa4ee; font-size: 12px; }
+.work-tab .tab-close { padding: 4px 8px 4px 2px; color: #71829d; font-size: 15px; }
+.work-tab .tab-close:hover { color: #ff8d8d; }
+.picker-anchor { position: relative; align-self: center; margin-left: 4px; }
+.work-add { width: 28px; height: 28px; border: 1px solid #25364f; border-radius: 8px; color: #9db9e9; background: #0e1a2b; font-size: 16px; line-height: 1; }
+.work-add:hover { background: #17304f; color: #fff; }
+.target-picker { position: fixed; z-index: 30; width: 300px; padding: 6px; border: 1px solid #2d4466; border-radius: 12px; background: #0e1b2c; box-shadow: 0 14px 40px #00000099; }
+.picker-section { padding: 8px 10px 4px; color: #687995; font-size: 11px; font-weight: 700; letter-spacing: .6px; }
+.target-picker button { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: 8px; color: #dfe9f7; background: transparent; text-align: left; }
+.target-picker button:hover, .target-picker button:focus-visible { background: #17304f; outline: none; }
+.target-picker strong, .target-picker small { display: block; }
+.target-picker small { margin-top: 2px; color: #71829d; font-size: 11px; }
+.picker-icon { width: 22px; text-align: center; color: #6fa4ee; font-size: 13px; }
+.target-picker .picker-hint { margin-top: 4px; padding: 8px 10px; border-top: 1px solid #1d2a3d; border-radius: 0 0 8px 8px; color: #71829d; font-size: 11px; }
+.panel-actions { display: flex; align-items: center; gap: 8px; }
+.quick-button { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; border: 1px solid #2b3b53; border-radius: 8px; color: #b9cbe5; background: #0e1a2b; font-size: 12px; font-weight: 600; }
+.quick-button:hover { border-color: #2f80ed; color: #fff; background: #14243b; }
+.quick-button span { color: #6fa4ee; }
 
 /* 터미널 */
 .terminal-view, .sftp-view { display: flex; flex-direction: column; height: calc(100vh - 176px); min-height: 360px; padding: 14px 28px 20px; }
@@ -16,6 +36,7 @@
 .terminal-add { width: 30px; height: 30px; border: 1px solid #25364f; border-radius: 8px; color: #9db9e9; background: #0e1a2b; font-size: 16px; }
 .terminal-panes { position: relative; flex: 1; min-height: 0; }
 .terminal-slot { position: absolute; inset: 0; }
+.terminal-view > .terminal-pane { flex: 1; min-height: 0; }
 .terminal-pane { position: relative; height: 100%; border: 1px solid #25364f; border-radius: 10px; overflow: hidden; background: #08101d; }
 .terminal-surface { height: 100%; padding: 8px 4px 4px 10px; }
 .terminal-overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; text-align: center; color: #c9d6e8; background: #08101dee; }

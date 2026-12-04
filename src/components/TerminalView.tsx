@@ -163,49 +163,11 @@ function TerminalPane({ projectId, host, visible }: PaneProps) {
   );
 }
 
-interface ViewProps {
-  projectId: string;
-  host: string;
-  visible: boolean;
-}
-
-export function TerminalView({ projectId, host, visible }: ViewProps) {
-  const [tabs, setTabs] = useState<number[]>([1]);
-  const [active, setActive] = useState(1);
-  const counter = useRef(1);
-
-  const addTab = () => {
-    counter.current += 1;
-    const id = counter.current;
-    setTabs((current) => [...current, id]);
-    setActive(id);
-  };
-
-  const closeTab = (id: number) => {
-    const next = tabs.filter((tab) => tab !== id);
-    setTabs(next);
-    if (active === id && next.length) setActive(next[next.length - 1]);
-  };
-
+/** 탭 하나가 터미널 세션 하나다. 숨겨져도 마운트를 유지해 세션이 살아 있게 한다. */
+export function TerminalTab({ projectId, host, visible }: PaneProps) {
   return (
     <div className={`terminal-view ${visible ? "" : "hidden"}`}>
-      <div className="terminal-tabs">
-        {tabs.map((id, index) => (
-          <span key={id} className={`terminal-tab ${active === id ? "active" : ""}`}>
-            <button onClick={() => setActive(id)}>터미널 {index + 1}</button>
-            <button className="tab-close" onClick={() => closeTab(id)} title="터미널 닫기">×</button>
-          </span>
-        ))}
-        <button className="terminal-add" onClick={addTab} title="새 터미널">＋</button>
-      </div>
-      <div className="terminal-panes">
-        {tabs.map((id) => (
-          <div key={id} className={`terminal-slot ${active === id ? "" : "hidden"}`}>
-            <TerminalPane projectId={projectId} host={host} visible={visible && active === id} />
-          </div>
-        ))}
-        {!tabs.length && <div className="terminal-empty"><button className="primary" onClick={addTab}>새 터미널 열기</button></div>}
-      </div>
+      <TerminalPane projectId={projectId} host={host} visible={visible} />
     </div>
   );
 }
