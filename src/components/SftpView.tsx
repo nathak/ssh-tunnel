@@ -218,8 +218,8 @@ export function SftpView({ projectId, target, secret, host, visible }: Props) {
             <HostKeyPrompt
               error={connectError}
               host={host}
-              onTrust={(fingerprint) => trustHostKey(projectId, fingerprint, target).then(reconnect).catch((error) => setConnectError(toConnectError(error)))}
-              onReset={() => resetHostKey(projectId, target).then(reconnect).catch((error) => setConnectError(toConnectError(error)))}
+              onTrust={(fingerprint) => trustHostKey(projectId, fingerprint, connectError.target ?? target).then(reconnect).catch((error) => setConnectError(toConnectError(error)))}
+              onReset={() => resetHostKey(projectId, connectError.target ?? target).then(reconnect).catch((error) => setConnectError(toConnectError(error)))}
               onCancel={() => setConnectError({ kind: "other", message: "연결하지 않았습니다." })}
             />
           )}

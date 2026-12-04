@@ -153,8 +153,8 @@ function TerminalPane({ projectId, target, secret, host, visible }: PaneProps) {
           <HostKeyPrompt
             error={error}
             host={host}
-            onTrust={(fingerprint) => trustHostKey(projectId, fingerprint, target).then(reconnect).catch((reason) => setError(toConnectError(reason)))}
-            onReset={() => resetHostKey(projectId, target).then(reconnect).catch((reason) => setError(toConnectError(reason)))}
+            onTrust={(fingerprint) => trustHostKey(projectId, fingerprint, error.target ?? target).then(reconnect).catch((reason) => setError(toConnectError(reason)))}
+            onReset={() => resetHostKey(projectId, error.target ?? target).then(reconnect).catch((reason) => setError(toConnectError(reason)))}
             onCancel={() => setError(null)}
           />
         </div>

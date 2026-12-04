@@ -74,6 +74,17 @@ async fn save_project(
             || new_secret;
         if changed {
             state.pool.close_project(&saved.id).await;
+        } else {
+            // 대상 주소가 바뀌었거나 삭제된 터널의 연결은 이전 서버의 것이다.
+            for old in &before.tunnels {
+                let gone = saved.tunnels.iter().find(|new| new.id == old.id).is_none_or(|new| {
+                    new.remote_host != old.remote_host || new.remote_port != old.remote_port
+                });
+                if gone {
+                    let target = SessionTarget::Tunnel { tunnel_id: old.id.clone() };
+                    state.pool.close_target(&saved.id, &target).await;
+                }
+            }
         }
     }
     Ok(saved)
@@ -239,8 +250,13 @@ async fn reset_host_key(
 ) -> Result<(), String> {
     let target = target.unwrap_or(SessionTarget::Bastion);
     // 고정 해제 후 실행 중인 터널이 자동으로 새 지문을 받아들이지 않도록 먼저 멈춘다.
-    state.manager.stop(&app, &project_id).await;
-    state.pool.close_project(&project_id).await;
+    // 대상 서버 지문만 초기화할 때는 Bastion과 포트포워딩에 영향이 없으므로 그 연결만 끊는다.
+    if matches!(target, SessionTarget::Tunnel { .. }) {
+        state.pool.close_target(&project_id, &target).await;
+    } else {
+        state.manager.stop(&app, &project_id).await;
+        state.pool.close_project(&project_id).await;
+    }
     state
         .store
         .lock()

@@ -92,6 +92,14 @@ impl ConfigStore {
                     Some(ssh)
                 });
         }
+        // 목록에서 빠진 터널의 키체인 비밀은 남기지 않는다.
+        for stored in &existing_tunnels {
+            if !input.tunnels.iter().any(|tunnel| tunnel.id == stored.id) {
+                let owner = tunnel_secret_owner(&input.id, &stored.id);
+                let _ = delete_secret(&owner, AuthType::Password);
+                let _ = delete_secret(&owner, AuthType::Pem);
+            }
+        }
 
         let existing_bastion = self
             .config
