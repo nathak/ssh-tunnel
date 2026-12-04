@@ -322,3 +322,29 @@ async fn tunnel_target_through_bastion() {
     assert!(ssh.host_key_fingerprint.is_none(), "주소가 바뀌면 지문을 비워야 한다");
     pool.close_all().await;
 }
+
+/// 연결하는 동안 `close_project`가 끼어들어도 닫을 수 없는 연결이 풀 밖에 남지 않는다.
+#[tokio::test]
+#[ignore]
+async fn close_during_connect_leaves_no_orphan() {
+    let dir = temp_dir();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let store = Arc::new(Mutex::new(ConfigStore::in_dir(dir.join("data"))));
+    let project = store.lock().unwrap().save_project(project_input(None)).unwrap();
+    let probe = SessionPool::new();
+    let fp = match probe.acquire(&store, &project.id).await {
+        Err(ConnectError::HostKeyUnknown { fingerprint, .. }) => fingerprint,
+        other => panic!("HostKeyUnknown을 기대했지만 {:?}", other.err()),
+    };
+    store.lock().unwrap().trust_target_fingerprint(&project.id, &crate::model::SessionTarget::Bastion, fp).unwrap();
+
+    let pool = Arc::new(SessionPool::new());
+    let (p, s, id) = (Arc::clone(&pool), Arc::clone(&store), project.id.clone());
+    let acquiring = tokio::spawn(async move { p.acquire(&s, &id).await.map(|_| ()) });
+    tokio::task::yield_now().await;
+    pool.close_project(&project.id).await;
+    let _ = acquiring.await.unwrap();
+    // 어느 쪽이 먼저였든, 풀 안에 살아 있는 연결이 남아 있으면 안 된다.
+    pool.acquire(&store, &project.id).await.expect("닫은 뒤에는 새로 연결된다");
+    pool.close_project(&project.id).await;
+}

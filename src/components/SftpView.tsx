@@ -34,9 +34,11 @@ interface Props {
   secret?: string;
   host: string;
   visible: boolean;
+  /** 진행 중인 전송이 있는지 바뀔 때마다 알린다. 탭을 닫기 전에 확인하는 데 쓴다. */
+  onBusyChange?: (busy: boolean) => void;
 }
 
-export function SftpView({ projectId, target, secret, host, visible }: Props) {
+export function SftpView({ projectId, target, secret, host, visible, onBusyChange }: Props) {
   const [attempt, setAttempt] = useState(0);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [cwd, setCwd] = useState("");
@@ -50,6 +52,14 @@ export function SftpView({ projectId, target, secret, host, visible }: Props) {
   const [transfers, setTransfers] = useState<TransferItem[]>([]);
   const [nameDialog, setNameDialog] = useState<NameDialog | null>(null);
   // 전송 완료 콜백이 최신 위치와 세션을 보도록 ref로도 들고 있는다.
+  const busyRef = useRef(onBusyChange);
+  busyRef.current = onBusyChange;
+  const busy = transfers.some((item) => item.state === "running");
+  useEffect(() => {
+    busyRef.current?.(busy);
+  }, [busy]);
+  // 언마운트되면 더는 전송 중이 아니다.
+  useEffect(() => () => busyRef.current?.(false), []);
   const cwdRef = useRef("");
   const sessionRef = useRef<string | null>(null);
 

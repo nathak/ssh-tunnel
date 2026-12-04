@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
@@ -114,6 +114,8 @@ function App() {
   // 프로젝트별로 사용자가 연 터미널/SFTP 탭. 모든 탭을 마운트해 두므로 탭을 바꿔도 세션이 유지된다.
   const [tabs, setTabs] = useState<Record<string, WorkTab[]>>({});
   const [activeTab, setActiveTab] = useState<Record<string, string>>({});
+  // 진행 중인 SFTP 전송이 있는 탭. 렌더링과 무관해서 ref로 둔다.
+  const busyTabs = useRef(new Set<string>());
   // 대상 서버 접속 정보를 물어보는 중인 터널.
   const [credDialog, setCredDialog] = useState<{ kind: TabKind; tunnelId: string } | null>(null);
 
@@ -184,6 +186,7 @@ function App() {
     const list = tabs[selectedId] ?? [];
     const index = list.findIndex((tab) => tab.id === id);
     if (index < 0) return;
+    if (busyTabs.current.has(id) && !window.confirm("파일 전송이 진행 중입니다. 탭을 닫으면 전송이 중단됩니다. 닫을까요?")) return;
     setTabs((state) => ({ ...state, [selectedId]: (state[selectedId] ?? []).filter((tab) => tab.id !== id) }));
     if (current === id) setActiveTab((state) => ({ ...state, [selectedId]: list[index - 1]?.id ?? "tunnel" }));
   };
@@ -261,7 +264,9 @@ function App() {
   };
 
   const removeProject = async () => {
-    if (!selectedId || !window.confirm(`'${draft.name}' 프로젝트를 삭제할까요?`)) return;
+    const transferring = (tabs[selectedId] ?? []).some((tab) => busyTabs.current.has(tab.id));
+    const warning = transferring ? "\n\n파일 전송이 진행 중이며 삭제하면 중단됩니다." : "";
+    if (!selectedId || !window.confirm(`'${draft.name}' 프로젝트를 삭제할까요?${warning}`)) return;
     setBusy(true);
     try {
       await invoke("delete_project", { projectId: selectedId });
@@ -361,7 +366,7 @@ function App() {
           const visible = selectedId === projectId && activeTab[projectId] === tab.id;
           return tab.kind === "ssh"
             ? <TerminalTab key={tab.id} projectId={projectId} target={target} secret={tab.secret} host={host} visible={visible} />
-            : <SftpView key={tab.id} projectId={projectId} target={target} secret={tab.secret} host={host} visible={visible} />;
+            : <SftpView key={tab.id} projectId={projectId} target={target} secret={tab.secret} host={host} visible={visible} onBusyChange={(busy) => { if (busy) busyTabs.current.add(tab.id); else busyTabs.current.delete(tab.id); }} />;
         }))}
 
         <div className={`content ${current === "tunnel" || !selectedId ? "" : "hidden"}`}>

@@ -107,6 +107,18 @@ impl SessionPool {
                 )
             }
         };
+        // 연결하는 동안 `close_*`가 이 슬롯을 맵에서 뺐다면 이 연결은 이전 설정의 것이고 이후로는
+        // 닫을 방법이 없다. `close_*`는 맵에서 뺀 뒤 슬롯 잠금을 기다리므로, 잠금을 쥔 채 확인하면 된다.
+        let still_registered = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&(project_id.to_owned(), target.clone()))
+            .is_some_and(|registered| Arc::ptr_eq(registered, &slot));
+        if !still_registered {
+            disconnect(Some(handle)).await;
+            return Err(anyhow::anyhow!("연결하는 동안 설정이 변경되어 연결을 닫았습니다. 다시 시도하세요").into());
+        }
         *guard = Some(Arc::clone(&handle));
         Ok(handle)
     }

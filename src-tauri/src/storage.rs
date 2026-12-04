@@ -65,6 +65,7 @@ impl ConfigStore {
         if input.id.trim().is_empty() {
             input.id = uuid::Uuid::new_v4().to_string();
         }
+        validate_ids(&input.id, input.tunnels.iter().map(|tunnel| tunnel.id.as_str()))?;
         let existing_tunnels: Vec<TunnelConfig> = self
             .config
             .projects
@@ -310,6 +311,14 @@ impl ConfigStore {
         if imported.version != 1 {
             anyhow::bail!("지원하지 않는 설정 버전입니다: {}", imported.version);
         }
+        // 기존 비밀을 지우기 전에 검증한다. ID는 키체인 이름에 들어가므로 형식이 틀린 파일은 거부한다.
+        let mut seen = std::collections::HashSet::new();
+        for project in &imported.projects {
+            if !seen.insert(project.id.as_str()) {
+                anyhow::bail!("가져오기 파일에 중복된 프로젝트 ID가 있습니다: {}", project.id);
+            }
+            validate_ids(&project.id, project.tunnels.iter().map(|tunnel| tunnel.id.as_str()))?;
+        }
         for project in &self.config.projects {
             let _ = delete_secret(&project.id, AuthType::Password);
             let _ = delete_secret(&project.id, AuthType::Pem);
@@ -388,6 +397,31 @@ pub fn delete_secret(project_id: &str, auth_type: AuthType) -> Result<()> {
     }
 }
 
+/// ID는 키체인 이름(`{프로젝트}:tunnel:{터널}`)에 들어가므로 구분자 `:`가 섞이지 않게 제한한다.
+fn validate_id(id: &str) -> Result<()> {
+    let valid = !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if valid {
+        Ok(())
+    } else {
+        anyhow::bail!("ID 형식이 올바르지 않습니다 (영문, 숫자, -, _ 최대 64자): {id}")
+    }
+}
+
+/// 프로젝트 ID와 터널 ID를 검증한다. 비어 있는 터널 ID는 저장할 때 새로 만들므로 건너뛴다.
+fn validate_ids<'a>(project_id: &str, tunnel_ids: impl Iterator<Item = &'a str>) -> Result<()> {
+    validate_id(project_id)?;
+    let mut seen = std::collections::HashSet::new();
+    for id in tunnel_ids.filter(|id| !id.trim().is_empty()) {
+        validate_id(id)?;
+        if !seen.insert(id) {
+            anyhow::bail!("터널 ID가 중복되었습니다: {id}");
+        }
+    }
+    Ok(())
+}
+
 /// 터널 접속 비밀의 키체인 소유자 이름. `get_secret`/`set_secret`/`delete_secret`에 `project_id` 대신 넘긴다.
 pub fn tunnel_secret_owner(project_id: &str, tunnel_id: &str) -> String {
     format!("{project_id}:tunnel:{tunnel_id}")
@@ -432,4 +466,19 @@ fn validate_input(input: &ProjectInput) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::*;
+
+    #[test]
+    fn ids_cannot_contain_keyring_separators() {
+        assert!(validate_id("3f2c9a52-1b7e-4c0e-9a55-0d6f1c2b7a10").is_ok());
+        assert!(validate_id("a:b").is_err());
+        assert!(validate_id("").is_err());
+        assert!(validate_id(&"x".repeat(65)).is_err());
+        assert!(validate_ids("p", ["t1", "t1"].into_iter()).is_err());
+        assert!(validate_ids("p", ["", ""].into_iter()).is_ok());
+    }
 }
