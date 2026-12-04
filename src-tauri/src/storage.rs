@@ -4,7 +4,9 @@ use anyhow::{Context, Result};
 use keyring::Entry;
 use tauri::{AppHandle, Manager};
 
-use crate::model::{AppConfig, AuthType, ProjectConfig, ProjectInput};
+use crate::model::{
+    AppConfig, AuthType, ProjectConfig, ProjectInput, SessionTarget, TargetSshConfig, TunnelConfig,
+};
 
 const KEYRING_SERVICE: &str = "com.ssh-tunnel.desktop";
 
@@ -63,10 +65,32 @@ impl ConfigStore {
         if input.id.trim().is_empty() {
             input.id = uuid::Uuid::new_v4().to_string();
         }
+        let existing_tunnels: Vec<TunnelConfig> = self
+            .config
+            .projects
+            .iter()
+            .find(|project| project.id == input.id)
+            .map(|project| project.tunnels.clone())
+            .unwrap_or_default();
         for tunnel in &mut input.tunnels {
             if tunnel.id.trim().is_empty() {
                 tunnel.id = uuid::Uuid::new_v4().to_string();
             }
+            // 대상 서버 접속 정보는 입력값을 믿지 않고 저장된 값을 쓴다. 화면의 오래된 사본이
+            // 고정된 지문이나 저장 여부를 덮어쓰지 못하게 하고, 변경은 save_tunnel_ssh로만 한다.
+            tunnel.ssh = existing_tunnels
+                .iter()
+                .find(|stored| stored.id == tunnel.id)
+                .and_then(|stored| {
+                    let mut ssh = stored.ssh.clone()?;
+                    // 대상 주소가 바뀌었다면 저장된 지문은 다른 서버의 것이다.
+                    if stored.remote_host != tunnel.remote_host
+                        || stored.remote_port != tunnel.remote_port
+                    {
+                        ssh.host_key_fingerprint = None;
+                    }
+                    Some(ssh)
+                });
         }
 
         let existing_bastion = self
@@ -126,27 +150,142 @@ impl ConfigStore {
         Ok(project)
     }
 
-    pub fn update_fingerprint(&mut self, id: &str, fingerprint: String) -> Result<()> {
-        if let Some(project) = self.config.projects.iter_mut().find(|p| p.id == id) {
-            project.bastion.host_key_fingerprint = Some(fingerprint);
-            self.persist()?;
-        }
-        Ok(())
-    }
-
-    pub fn clear_fingerprint(&mut self, id: &str) -> Result<()> {
-        if let Some(project) = self.config.projects.iter_mut().find(|p| p.id == id) {
-            project.bastion.host_key_fingerprint = None;
-            self.persist()?;
-        }
-        Ok(())
-    }
-
     pub fn delete_project(&mut self, id: &str) -> Result<()> {
+        if let Some(project) = self.config.projects.iter().find(|project| project.id == id) {
+            delete_tunnel_secrets(project);
+        }
         self.config.projects.retain(|project| project.id != id);
         let _ = delete_secret(id, AuthType::Password);
         let _ = delete_secret(id, AuthType::Pem);
         self.persist()
+    }
+
+    /// 대상 서버 접속 정보를 저장한다. 같은 서버(사용자만 바뀐 경우 포함)면 지문은 유지한다.
+    /// 비밀번호나 키 암호는 `save_secret`이 켜져 있을 때만 키체인에 저장한다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_tunnel_ssh(
+        &mut self,
+        project_id: &str,
+        tunnel_id: &str,
+        username: String,
+        auth_type: AuthType,
+        pem_path: String,
+        secret: Option<&str>,
+        save_secret: bool,
+    ) -> Result<ProjectConfig> {
+        if username.trim().is_empty() {
+            anyhow::bail!("사용자 ID를 입력하세요");
+        }
+        if auth_type == AuthType::Pem && pem_path.trim().is_empty() {
+            anyhow::bail!("PEM 키 파일 경로를 입력하세요");
+        }
+        let owner = tunnel_secret_owner(project_id, tunnel_id);
+        let project = self
+            .config
+            .projects
+            .iter_mut()
+            .find(|project| project.id == project_id)
+            .context("프로젝트를 찾을 수 없습니다")?;
+        let tunnel = project
+            .tunnels
+            .iter_mut()
+            .find(|tunnel| tunnel.id == tunnel_id)
+            .context("터널을 찾을 수 없습니다")?;
+        let previous = tunnel.ssh.take();
+        if let Some(previous) = &previous {
+            if previous.auth_type != auth_type {
+                let _ = delete_secret(&owner, previous.auth_type);
+            }
+        }
+        let mut has_secret = previous
+            .as_ref()
+            .is_some_and(|previous| previous.auth_type == auth_type && previous.has_secret);
+        match secret.filter(|value| !value.is_empty()) {
+            Some(value) if save_secret => {
+                set_secret(&owner, auth_type, value)?;
+                has_secret = true;
+            }
+            // 저장하지 않기로 했다면 이전에 저장해 둔 비밀도 지운다.
+            _ if !save_secret => {
+                let _ = delete_secret(&owner, auth_type);
+                has_secret = false;
+            }
+            _ => {}
+        }
+        tunnel.ssh = Some(TargetSshConfig {
+            username: username.trim().to_owned(),
+            auth_type,
+            pem_path,
+            has_secret,
+            host_key_fingerprint: previous.and_then(|previous| previous.host_key_fingerprint),
+        });
+        let saved = project.clone();
+        self.persist()?;
+        Ok(saved)
+    }
+
+    /// 대상(Bastion 또는 터널)의 지문을 저장한다. 이미 있으면 덮어쓰지 않고 같은 값만 허용한다.
+    pub fn trust_target_fingerprint(
+        &mut self,
+        project_id: &str,
+        target: &SessionTarget,
+        fingerprint: String,
+    ) -> Result<()> {
+        let project = self
+            .config
+            .projects
+            .iter_mut()
+            .find(|project| project.id == project_id)
+            .context("프로젝트를 찾을 수 없습니다")?;
+        let slot = match target {
+            SessionTarget::Bastion => &mut project.bastion.host_key_fingerprint,
+            SessionTarget::Tunnel { tunnel_id } => {
+                &mut project
+                    .tunnels
+                    .iter_mut()
+                    .find(|tunnel| &tunnel.id == tunnel_id)
+                    .context("터널을 찾을 수 없습니다")?
+                    .ssh
+                    .as_mut()
+                    .context("대상 서버 접속 정보가 없습니다")?
+                    .host_key_fingerprint
+            }
+        };
+        match slot {
+            Some(stored) if *stored == fingerprint => return Ok(()),
+            Some(_) => anyhow::bail!("이미 다른 호스트 키가 고정되어 있습니다. 먼저 초기화하세요"),
+            None => *slot = Some(fingerprint),
+        }
+        self.persist()
+    }
+
+    pub fn clear_target_fingerprint(
+        &mut self,
+        project_id: &str,
+        target: &SessionTarget,
+    ) -> Result<()> {
+        if let Some(project) = self
+            .config
+            .projects
+            .iter_mut()
+            .find(|project| project.id == project_id)
+        {
+            match target {
+                SessionTarget::Bastion => project.bastion.host_key_fingerprint = None,
+                SessionTarget::Tunnel { tunnel_id } => {
+                    if let Some(ssh) = project
+                        .tunnels
+                        .iter_mut()
+                        .find(|tunnel| &tunnel.id == tunnel_id)
+                        .and_then(|tunnel| tunnel.ssh.as_mut())
+                    {
+                        ssh.host_key_fingerprint = None;
+                    }
+                }
+            }
+            self.persist()?;
+        }
+        Ok(())
     }
 
     pub fn export_to(&self, path: PathBuf) -> Result<()> {
@@ -166,9 +305,15 @@ impl ConfigStore {
         for project in &self.config.projects {
             let _ = delete_secret(&project.id, AuthType::Password);
             let _ = delete_secret(&project.id, AuthType::Pem);
+            delete_tunnel_secrets(project);
         }
         for project in &mut imported.projects {
             project.bastion.has_secret = false;
+            for tunnel in &mut project.tunnels {
+                if let Some(ssh) = tunnel.ssh.as_mut() {
+                    ssh.has_secret = false;
+                }
+            }
         }
         self.config = imported;
         self.persist()?;
@@ -221,17 +366,30 @@ pub fn get_secret(project_id: &str, auth_type: AuthType) -> Result<Option<String
     }
 }
 
-fn set_secret(project_id: &str, auth_type: AuthType, value: &str) -> Result<()> {
+pub fn set_secret(project_id: &str, auth_type: AuthType, value: &str) -> Result<()> {
     Entry::new(KEYRING_SERVICE, &secret_name(project_id, auth_type))?
         .set_password(value)
         .context("Windows 자격 증명 관리자에 인증 정보를 저장하지 못했습니다")
 }
 
-fn delete_secret(project_id: &str, auth_type: AuthType) -> Result<()> {
+pub fn delete_secret(project_id: &str, auth_type: AuthType) -> Result<()> {
     let entry = Entry::new(KEYRING_SERVICE, &secret_name(project_id, auth_type))?;
     match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// 터널 접속 비밀의 키체인 소유자 이름. `get_secret`/`set_secret`/`delete_secret`에 `project_id` 대신 넘긴다.
+pub fn tunnel_secret_owner(project_id: &str, tunnel_id: &str) -> String {
+    format!("{project_id}:tunnel:{tunnel_id}")
+}
+
+fn delete_tunnel_secrets(project: &ProjectConfig) {
+    for tunnel in &project.tunnels {
+        let owner = tunnel_secret_owner(&project.id, &tunnel.id);
+        let _ = delete_secret(&owner, AuthType::Password);
+        let _ = delete_secret(&owner, AuthType::Pem);
     }
 }
 

@@ -57,6 +57,7 @@ fn project_input(fingerprint: Option<String>) -> ProjectInput {
             remote_host: "127.0.0.1".into(),
             remote_port: 22,
             enabled: true,
+            ssh: None,
         }],
         auto_reconnect: false,
         retry_interval_secs: 5,
@@ -93,7 +94,7 @@ async fn host_key_terminal_and_sftp_against_real_server() {
 
     // 1) 지문이 없으면 확인 전에는 연결이 거부되고, 관측한 지문이 오류로 온다.
     let fingerprint = match pool.acquire(&store, &project.id).await {
-        Err(ConnectError::HostKeyUnknown { fingerprint }) => fingerprint,
+        Err(ConnectError::HostKeyUnknown { fingerprint, .. }) => fingerprint,
         other => panic!("HostKeyUnknown을 기대했지만 {:?}", other.err()),
     };
     assert!(fingerprint.starts_with("SHA256:"));
@@ -105,7 +106,7 @@ async fn host_key_terminal_and_sftp_against_real_server() {
     // 2) 다른 지문이 고정돼 있으면 거부된다.
     let wrong = store.lock().unwrap().save_project(project_input(Some("SHA256:wrong".into()))).unwrap();
     match pool.acquire(&store, &wrong.id).await {
-        Err(ConnectError::HostKeyMismatch { expected, got }) => {
+        Err(ConnectError::HostKeyMismatch { expected, got, .. }) => {
             assert_eq!(expected, "SHA256:wrong");
             assert_eq!(got, fingerprint);
         }
@@ -113,7 +114,7 @@ async fn host_key_terminal_and_sftp_against_real_server() {
     }
 
     // 3) 사용자가 신뢰하면 연결되고, 같은 연결을 재사용한다.
-    store.lock().unwrap().update_fingerprint(&project.id, fingerprint.clone()).unwrap();
+    store.lock().unwrap().trust_target_fingerprint(&project.id, &crate::model::SessionTarget::Bastion, fingerprint.clone()).unwrap();
     let handle = pool.acquire(&store, &project.id).await.expect("신뢰 후에는 연결돼야 한다");
     let again = pool.acquire(&store, &project.id).await.unwrap();
     assert!(Arc::ptr_eq(&handle, &again), "풀은 살아 있는 연결을 재사용해야 한다");
@@ -249,4 +250,75 @@ async fn host_key_terminal_and_sftp_against_real_server() {
     assert!(!Arc::ptr_eq(&handle, &fresh));
     pool.close_all().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 포트포워딩 대상(Bastion 뒤)에 직접 접속한다. 테스트에서는 Bastion과 대상이 같은 sshd다.
+#[tokio::test]
+#[ignore]
+async fn tunnel_target_through_bastion() {
+    use crate::model::SessionTarget;
+
+    let dir = temp_dir();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let store = Arc::new(Mutex::new(ConfigStore::in_dir(dir.join("data"))));
+    let mut input = project_input(None);
+    input.tunnels[0].remote_port = env("E2E_PORT").parse().unwrap();
+    let project = store.lock().unwrap().save_project(input).unwrap();
+    let tunnel_id = project.tunnels[0].id.clone();
+    let target = SessionTarget::Tunnel { tunnel_id: tunnel_id.clone() };
+    let pool = SessionPool::new();
+
+    // Bastion 지문부터 신뢰한다.
+    let bastion_fp = match pool.acquire(&store, &project.id).await {
+        Err(ConnectError::HostKeyUnknown { fingerprint, .. }) => fingerprint,
+        other => panic!("HostKeyUnknown을 기대했지만 {:?}", other.err()),
+    };
+    store.lock().unwrap().trust_target_fingerprint(&project.id, &SessionTarget::Bastion, bastion_fp).unwrap();
+
+    // 접속 정보가 없으면 거부된다.
+    assert!(pool.acquire_target(&store, &project.id, &target, None).await.is_err());
+    store
+        .lock()
+        .unwrap()
+        .update_tunnel_ssh(&project.id, &tunnel_id, env("E2E_USER"), AuthType::Pem, env("E2E_KEY"), None, false)
+        .unwrap();
+
+    // 대상 지문이 확인되기 전에는 거부되고, 오류는 대상이 터널임을 알려 준다.
+    let fingerprint = match pool.acquire_target(&store, &project.id, &target, None).await {
+        Err(ConnectError::HostKeyUnknown { fingerprint, target: reported }) => {
+            assert_eq!(reported, target);
+            fingerprint
+        }
+        other => panic!("HostKeyUnknown을 기대했지만 {:?}", other.err()),
+    };
+    store.lock().unwrap().trust_target_fingerprint(&project.id, &target, fingerprint).unwrap();
+
+    let handle = pool.acquire_target(&store, &project.id, &target, None).await.expect("신뢰 후 연결");
+    let bastion = pool.acquire(&store, &project.id).await.unwrap();
+    assert!(!Arc::ptr_eq(&handle, &bastion), "대상 연결은 Bastion 연결과 달라야 한다");
+
+    let terminals = Arc::new(TerminalManager::new());
+    let (channel, events) = collector::<TerminalEvent>();
+    let session = terminals.open(handle, 80, 24, channel).await.unwrap();
+    terminals.write(&session, b"echo via-$((6*7)); exit 0\n".to_vec()).await.unwrap();
+    wait_for(&events, |e| e.iter().any(|x| matches!(x, TerminalEvent::Closed { .. })), "터미널 종료").await;
+    let mut output = Vec::new();
+    for event in events.lock().unwrap().iter() {
+        if let TerminalEvent::Data { data } = event {
+            output.extend(STANDARD.decode(data).unwrap());
+        }
+    }
+    assert!(String::from_utf8_lossy(&output).contains("via-42"));
+
+    // 대상 주소가 바뀌면 저장된 지문은 비워진다.
+    let mut changed = store.lock().unwrap().project(&project.id).unwrap();
+    changed.tunnels[0].remote_host = "10.9.9.9".into();
+    let saved = store.lock().unwrap().save_project(ProjectInput {
+        id: changed.id.clone(), name: changed.name.clone(), bastion: changed.bastion.clone(),
+        tunnels: changed.tunnels.clone(), auto_reconnect: false, retry_interval_secs: 5,
+        health_check_interval_secs: 15, password: None, pem_passphrase: None,
+    }).unwrap();
+    let ssh = saved.tunnels[0].ssh.as_ref().expect("접속 정보는 유지");
+    assert!(ssh.host_key_fingerprint.is_none(), "주소가 바뀌면 지문을 비워야 한다");
+    pool.close_all().await;
 }

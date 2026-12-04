@@ -9,7 +9,9 @@ mod tunnel;
 
 use std::{path::PathBuf, sync::{Arc, Mutex}};
 
-use model::{AppConfig, ConfigEnvelope, ProjectConfig, ProjectInput, ProjectStatus};
+use model::{
+    AppConfig, AuthType, ConfigEnvelope, ProjectConfig, ProjectInput, ProjectStatus, SessionTarget,
+};
 use storage::ConfigStore;
 use tauri::{ipc::Channel, AppHandle, Manager, State};
 use sftp::{RemoteEntry, SftpManager, SftpOpened, TransferEvent};
@@ -74,6 +76,37 @@ async fn save_project(
             state.pool.close_project(&saved.id).await;
         }
     }
+    Ok(saved)
+}
+
+/// 포트포워딩 대상 서버의 접속 정보를 저장한다. 접속 대상이나 인증이 바뀌면 열려 있는 연결을 끊는다.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn save_tunnel_ssh(
+    state: State<'_, AppState>,
+    project_id: String,
+    tunnel_id: String,
+    username: String,
+    auth_type: AuthType,
+    pem_path: String,
+    secret: Option<String>,
+    save_secret: bool,
+) -> Result<ProjectConfig, String> {
+    let saved = state
+        .store
+        .lock()
+        .map_err(|_| state_error())?
+        .update_tunnel_ssh(
+            &project_id,
+            &tunnel_id,
+            username,
+            auth_type,
+            pem_path,
+            secret.as_deref(),
+            save_secret,
+        )
+        .map_err(|error| error.to_string())?;
+    state.pool.close_project(&project_id).await;
     Ok(saved)
 }
 
@@ -180,21 +213,17 @@ fn trust_host_key(
     state: State<'_, AppState>,
     project_id: String,
     fingerprint: String,
+    target: Option<SessionTarget>,
 ) -> Result<(), String> {
     if !fingerprint.starts_with("SHA256:") {
         return Err("지문 형식이 올바르지 않습니다".into());
     }
-    let mut store = state.store.lock().map_err(|_| state_error())?;
-    let project = store
-        .project(&project_id)
-        .ok_or_else(|| "프로젝트를 찾을 수 없습니다".to_string())?;
-    match project.bastion.host_key_fingerprint {
-        Some(stored) if stored == fingerprint => Ok(()),
-        Some(_) => Err("이미 다른 호스트 키가 고정되어 있습니다. 먼저 초기화하세요".into()),
-        None => store
-            .update_fingerprint(&project_id, fingerprint)
-            .map_err(|error| error.to_string()),
-    }
+    state
+        .store
+        .lock()
+        .map_err(|_| state_error())?
+        .trust_target_fingerprint(&project_id, &target.unwrap_or(SessionTarget::Bastion), fingerprint)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -202,7 +231,9 @@ async fn reset_host_key(
     app: AppHandle,
     state: State<'_, AppState>,
     project_id: String,
+    target: Option<SessionTarget>,
 ) -> Result<(), String> {
+    let target = target.unwrap_or(SessionTarget::Bastion);
     // 고정 해제 후 실행 중인 터널이 자동으로 새 지문을 받아들이지 않도록 먼저 멈춘다.
     state.manager.stop(&app, &project_id).await;
     state.pool.close_project(&project_id).await;
@@ -210,7 +241,7 @@ async fn reset_host_key(
         .store
         .lock()
         .map_err(|_| state_error())?
-        .clear_fingerprint(&project_id)
+        .clear_target_fingerprint(&project_id, &target)
         .map_err(|error| error.to_string())
 }
 
@@ -229,10 +260,17 @@ async fn terminal_open(
     cols: u32,
     rows: u32,
     on_event: Channel<TerminalEvent>,
+    target: Option<SessionTarget>,
+    secret: Option<String>,
 ) -> Result<String, ConnectErrorPayload> {
     let handle = state
         .pool
-        .acquire(&state.store, &project_id)
+        .acquire_target(
+            &state.store,
+            &project_id,
+            &target.unwrap_or(SessionTarget::Bastion),
+            secret.as_deref(),
+        )
         .await
         .map_err(ConnectErrorPayload::from)?;
     state
@@ -280,10 +318,17 @@ async fn terminal_close(state: State<'_, AppState>, session_id: String) -> Resul
 async fn sftp_open(
     state: State<'_, AppState>,
     project_id: String,
+    target: Option<SessionTarget>,
+    secret: Option<String>,
 ) -> Result<SftpOpened, ConnectErrorPayload> {
     let handle = state
         .pool
-        .acquire(&state.store, &project_id)
+        .acquire_target(
+            &state.store,
+            &project_id,
+            &target.unwrap_or(SessionTarget::Bastion),
+            secret.as_deref(),
+        )
         .await
         .map_err(ConnectErrorPayload::from)?;
     state.sftp.open(handle).await.map_err(other_error)
@@ -413,6 +458,7 @@ pub fn run() {
             get_statuses,
             export_config,
             import_config,
+            save_tunnel_ssh,
             trust_host_key,
             reset_host_key,
             terminal_open,

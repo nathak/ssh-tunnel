@@ -60,6 +60,33 @@ pub struct TunnelConfig {
     pub remote_host: String,
     pub remote_port: u16,
     pub enabled: bool,
+    /// 이 터널의 대상 서버에 터미널/SFTP로 접속할 때 쓰는 정보. 저장된 값만 신뢰하며
+    /// `save_project`의 입력값은 무시하고 `save_tunnel_ssh`로만 바꾼다.
+    #[serde(default)]
+    pub ssh: Option<TargetSshConfig>,
+}
+
+/// 포트포워딩 대상 서버(Bastion 뒤)에 접속하기 위한 정보. 비밀번호와 키 암호는 키체인에 둔다.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetSshConfig {
+    pub username: String,
+    pub auth_type: AuthType,
+    #[serde(default)]
+    pub pem_path: String,
+    #[serde(default)]
+    pub has_secret: bool,
+    #[serde(default)]
+    pub host_key_fingerprint: Option<String>,
+}
+
+/// 터미널/SFTP가 접속하는 대상.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum SessionTarget {
+    Bastion,
+    #[serde(rename_all = "camelCase")]
+    Tunnel { tunnel_id: String },
 }
 
 #[derive(Debug, Clone, Deserialize)]
