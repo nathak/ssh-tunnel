@@ -99,3 +99,21 @@ export interface TargetSsh {
 
 export const sameTarget = (a: SessionTarget, b: SessionTarget) =>
   a.type === b.type && (a.type === "bastion" || (b.type === "tunnel" && a.tunnelId === b.tunnelId));
+
+/** 백엔드 `TunnelStatsSnapshot`. 실행 중인 프로젝트의 리슨 포트 한 개의 현황이다. */
+export interface TunnelStatsSnapshot {
+  tunnelId: string;
+  name: string;
+  local: string;
+  remote: string;
+  listening: boolean;
+  active: number;
+  total: number;
+  bytesUp: number;
+  bytesDown: number;
+  runStartedAt: number;
+  sampledAt: number;
+}
+
+export const tunnelStats = (projectId: string) =>
+  invoke<TunnelStatsSnapshot[]>("tunnel_stats", { projectId });

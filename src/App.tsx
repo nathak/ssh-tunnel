@@ -8,6 +8,7 @@ import { SftpView } from "./components/SftpView";
 import { TerminalTab } from "./components/TerminalView";
 import { TargetCredentialsDialog } from "./components/TargetCredentialsDialog";
 import { WorkTabs } from "./components/WorkTabs";
+import { PortActivity } from "./components/PortActivity";
 import { sameTarget } from "./api";
 import type { SessionTarget, TabKind, TargetSsh, WorkTab } from "./api";
 import type { Section } from "./components/WorkTabs";
@@ -426,6 +427,13 @@ function App() {
               {!draft.tunnels.length && <div className="empty-table">등록된 터널이 없습니다.</div>}
             </div>
           </section>
+
+          {selectedId && (
+            <section className="panel">
+              <div className="panel-title"><div><span className="section-icon">◔</span><div><h2>리슨 포트 현황</h2><p>열려 있는 로컬 포트의 연결 수와 전송 속도를 2초마다 갱신합니다.</p></div></div></div>
+              <PortActivity key={selectedId} projectId={selectedId} visible={current === "tunnel"} running={!!running} bastionLabel={(() => { const saved = projects.find((project) => project.id === selectedId)?.bastion; return saved ? `${saved.username}@${saved.host}:${saved.port}` : ""; })()} />
+            </section>
+          )}
 
           <section className="panel compact-panel">
             <div className="panel-title"><div><span className="section-icon">↻</span><div><h2>연결 복구</h2><p>상태를 주기적으로 확인하고 끊어진 연결을 복구합니다.</p></div></div></div>
