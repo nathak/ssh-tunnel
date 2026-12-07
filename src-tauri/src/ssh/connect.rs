@@ -42,6 +42,8 @@ pub enum ConnectError {
         got: String,
         target: SessionTarget,
     },
+    /// Wrong credentials or an unreadable key. Retrying cannot help and risks locking the account.
+    Auth(anyhow::Error),
     Other(anyhow::Error),
 }
 
@@ -52,6 +54,11 @@ impl ConnectError {
             self,
             Self::HostKeyUnknown { .. } | Self::HostKeyMismatch { .. }
         )
+    }
+
+    /// Network-level failures are worth retrying; host key and credential problems are not.
+    pub fn is_retryable(&self) -> bool {
+        !self.is_host_key() && !matches!(self, Self::Auth(_))
     }
 }
 
@@ -95,7 +102,7 @@ impl From<ConnectError> for ConnectErrorPayload {
                 target,
                 message,
             },
-            ConnectError::Other(_) => Self::Other { message },
+            ConnectError::Auth(_) | ConnectError::Other(_) => Self::Other { message },
         }
     }
 }
@@ -110,7 +117,7 @@ impl fmt::Display for ConnectError {
                 f,
                 "호스트 키가 저장된 값과 다릅니다. 중간자 공격일 수 있습니다 (저장됨 {expected}, 수신 {got})"
             ),
-            Self::Other(error) => write!(f, "{error:#}"),
+            Self::Auth(error) | Self::Other(error) => write!(f, "{error:#}"),
         }
     }
 }
@@ -211,13 +218,17 @@ async fn authenticate(
         AuthType::Password => session
             .authenticate_password(
                 endpoint.username.to_owned(),
-                secret.context("SSH 비밀번호가 없습니다")?.to_owned(),
+                secret
+                    .context("SSH 비밀번호가 없습니다")
+                    .map_err(ConnectError::Auth)?
+                    .to_owned(),
             )
             .await?
             .success(),
         AuthType::Pem => {
             let key = load_secret_key(endpoint.pem_path, secret.filter(|value| !value.is_empty()))
-                .with_context(|| format!("PEM 키를 읽지 못했습니다: {}", endpoint.pem_path))?;
+                .with_context(|| format!("PEM 키를 읽지 못했습니다: {}", endpoint.pem_path))
+                .map_err(ConnectError::Auth)?;
             let hash = session.best_supported_rsa_hash().await?.flatten();
             session
                 .authenticate_publickey(
@@ -231,7 +242,7 @@ async fn authenticate(
     if authenticated {
         Ok(())
     } else {
-        Err(anyhow::anyhow!("SSH 인증에 실패했습니다").into())
+        Err(ConnectError::Auth(anyhow::anyhow!("SSH 인증에 실패했습니다")))
     }
 }
 

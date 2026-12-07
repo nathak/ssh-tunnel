@@ -1,28 +1,148 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex as StdMutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        Arc, Mutex as StdMutex,
+    },
+    task::{Context as TaskContext, Poll},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use russh::client::Handle;
 use tauri::{AppHandle, Emitter};
 use tokio::{
-    io::copy_bidirectional,
-    net::TcpListener,
-    sync::{Mutex, RwLock},
+    io::{copy_bidirectional, AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpStream},
+    sync::{watch, Mutex, RwLock},
+    time::MissedTickBehavior,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    model::{AuthType, ConnectionState, ProjectConfig, ProjectStatus, TunnelConfig},
+    model::{AuthType, ConnectionState, ProjectConfig, ProjectStatus, TunnelConfig, TunnelStatsSnapshot},
     ssh::connect::{connect_authenticated, ClientHandler, ConnectError, HostKeyPolicy},
     storage::{get_secret, ConfigStore},
 };
 
+/// Live counters for one listening local port. Written by the accept/forward tasks, read by `stats`.
+pub struct TunnelStats {
+    tunnel_id: String,
+    name: String,
+    local: String,
+    remote: String,
+    listening: AtomicBool,
+    active: AtomicU32,
+    total: AtomicU64,
+    bytes_up: AtomicU64,
+    bytes_down: AtomicU64,
+}
+
+impl TunnelStats {
+    fn new(tunnel: &TunnelConfig) -> Self {
+        Self {
+            tunnel_id: tunnel.id.clone(),
+            name: tunnel.name.clone(),
+            local: format!("{}:{}", tunnel.local_host, tunnel.local_port),
+            remote: format!("{}:{}", tunnel.remote_host, tunnel.remote_port),
+            listening: AtomicBool::new(false),
+            active: AtomicU32::new(0),
+            total: AtomicU64::new(0),
+            bytes_up: AtomicU64::new(0),
+            bytes_down: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Counters of the current run of a project. Replaced when the project starts again.
+struct ProjectStats {
+    started_at: u64,
+    tunnels: Vec<Arc<TunnelStats>>,
+}
+
+/// Marks a port as listening for as long as its accept loop lives, however the loop ends.
+struct ListeningGuard(Arc<TunnelStats>);
+
+impl ListeningGuard {
+    fn new(stats: Arc<TunnelStats>) -> Self {
+        stats.listening.store(true, Ordering::Relaxed);
+        Self(stats)
+    }
+}
+
+impl Drop for ListeningGuard {
+    fn drop(&mut self) {
+        self.0.listening.store(false, Ordering::Relaxed);
+    }
+}
+
+struct ActiveGuard(Arc<TunnelStats>);
+
+impl ActiveGuard {
+    fn new(stats: Arc<TunnelStats>) -> Self {
+        stats.total.fetch_add(1, Ordering::Relaxed);
+        stats.active.fetch_add(1, Ordering::Relaxed);
+        Self(stats)
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Counts bytes passing through the local side: reads are upload, writes are download.
+struct Counted<'a> {
+    inner: &'a mut TcpStream,
+    stats: &'a TunnelStats,
+}
+
+impl AsyncRead for Counted<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if poll.is_ready() {
+            let read = buf.filled().len().saturating_sub(before) as u64;
+            self.stats.bytes_up.fetch_add(read, Ordering::Relaxed);
+        }
+        poll
+    }
+}
+
+impl AsyncWrite for Counted<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let poll = Pin::new(&mut *self.inner).poll_write(cx, data);
+        if let Poll::Ready(Ok(written)) = &poll {
+            self.stats.bytes_down.fetch_add(*written as u64, Ordering::Relaxed);
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
 pub struct TunnelManager {
     runtimes: Mutex<HashMap<String, CancellationToken>>,
     statuses: RwLock<HashMap<String, ProjectStatus>>,
+    // A std mutex is enough: it only guards lookups and swaps and is never held across an await.
+    stats: StdMutex<HashMap<String, Arc<ProjectStats>>>,
 }
 
 impl TunnelManager {
@@ -30,7 +150,31 @@ impl TunnelManager {
         Self {
             runtimes: Mutex::new(HashMap::new()),
             statuses: RwLock::new(HashMap::new()),
+            stats: StdMutex::new(HashMap::new()),
         }
+    }
+
+    pub fn stats(&self, project_id: &str) -> Vec<TunnelStatsSnapshot> {
+        let Some(run) = self.stats.lock().ok().and_then(|map| map.get(project_id).cloned()) else {
+            return Vec::new();
+        };
+        let sampled_at = now_millis();
+        run.tunnels
+            .iter()
+            .map(|tunnel| TunnelStatsSnapshot {
+                tunnel_id: tunnel.tunnel_id.clone(),
+                name: tunnel.name.clone(),
+                local: tunnel.local.clone(),
+                remote: tunnel.remote.clone(),
+                listening: tunnel.listening.load(Ordering::Relaxed),
+                active: tunnel.active.load(Ordering::Relaxed),
+                total: tunnel.total.load(Ordering::Relaxed),
+                bytes_up: tunnel.bytes_up.load(Ordering::Relaxed),
+                bytes_down: tunnel.bytes_down.load(Ordering::Relaxed),
+                run_started_at: run.started_at,
+                sampled_at,
+            })
+            .collect()
     }
 
     pub async fn start(
@@ -102,6 +246,34 @@ impl TunnelManager {
     }
 }
 
+type LiveSession = Option<(Arc<Handle<ClientHandler>>, CancellationToken)>;
+
+/// A connection that stayed up this long counts as healthy, so the next failure starts the backoff over.
+const STABLE_AFTER: Duration = Duration::from_secs(60);
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
+const PING_MAX_FAILURES: u32 = 2;
+/// How long a local client waits for the tunnel to come back before its connection is closed.
+const SESSION_WAIT: Duration = Duration::from_secs(10);
+
+/// Exponential backoff in seconds: base, 2x, 4x ... capped at max(base, 60).
+fn backoff_secs(base: u64, attempt: u32) -> u64 {
+    let base = base.max(1);
+    let exponent = attempt.saturating_sub(1).min(16);
+    base.saturating_mul(1u64 << exponent).min(base.max(60))
+}
+
+/// Backoff with +-20% jitter so several projects do not hammer the server in lockstep.
+fn backoff_delay(base: u64, attempt: u32) -> Duration {
+    let jitter = u64::from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos()
+            % 41,
+    );
+    Duration::from_millis(backoff_secs(base, attempt) * 1000 * (80 + jitter) / 100)
+}
+
 async fn run_project(
     manager: Arc<TunnelManager>,
     app: AppHandle,
@@ -110,6 +282,64 @@ async fn run_project(
     secret: Option<String>,
     cancel: CancellationToken,
 ) {
+    let fail = |message: String| ProjectStatus {
+        project_id: project.id.clone(),
+        state: ConnectionState::Error,
+        message,
+        retry_count: 0,
+        connected_since: None,
+    };
+
+    let enabled: Vec<_> = project
+        .tunnels
+        .iter()
+        .filter(|tunnel| tunnel.enabled)
+        .cloned()
+        .collect();
+    if enabled.is_empty() {
+        manager.set_status(&app, fail("활성화된 터널이 없습니다".into())).await;
+        return;
+    }
+
+    // Bind once for the whole run so local ports stay open while the SSH session reconnects.
+    // A port that cannot be bound is a configuration problem, so nothing starts.
+    if let Ok(mut map) = manager.stats.lock() {
+        map.remove(&project.id);
+    }
+    let mut listeners = Vec::with_capacity(enabled.len());
+    for tunnel in enabled {
+        let address = format!("{}:{}", tunnel.local_host, tunnel.local_port);
+        match TcpListener::bind(&address).await {
+            Ok(listener) => listeners.push((listener, tunnel)),
+            Err(error) => {
+                manager
+                    .set_status(&app, fail(format!("로컬 포트를 열 수 없습니다: {address} ({error})")))
+                    .await;
+                return;
+            }
+        }
+    }
+
+    let (live_tx, live_rx) = watch::channel::<LiveSession>(None);
+    // Stops the accept loops however this function returns.
+    let run_cancel = cancel.child_token();
+    let _stop_listeners = run_cancel.clone().drop_guard();
+    let tunnel_count = listeners.len();
+    let run_stats = Arc::new(ProjectStats {
+        started_at: now_millis(),
+        tunnels: listeners.iter().map(|(_, tunnel)| Arc::new(TunnelStats::new(tunnel))).collect(),
+    });
+    if let Ok(mut map) = manager.stats.lock() {
+        map.insert(project.id.clone(), Arc::clone(&run_stats));
+    }
+    for ((listener, tunnel), stats) in listeners.into_iter().zip(run_stats.tunnels.iter().cloned()) {
+        let rx = live_rx.clone();
+        let token = run_cancel.clone();
+        tauri::async_runtime::spawn(async move {
+            accept_connections(listener, tunnel, stats, rx, token).await;
+        });
+    }
+
     let mut retry_count = 0;
     loop {
         if cancel.is_cancelled() {
@@ -133,69 +363,70 @@ async fn run_project(
             )
             .await;
 
-        match connect_and_forward(
+        let mut connected_at = None;
+        let result = connect_and_forward(
             &manager,
             &app,
             &project,
             secret.as_deref(),
             retry_count,
+            tunnel_count,
             &cancel,
             &store,
+            &live_tx,
+            &mut connected_at,
         )
-        .await
-        {
-            Ok(()) if cancel.is_cancelled() => break,
-            Ok(()) => {
-                retry_count += 1;
-                manager
-                    .set_status(
-                        &app,
-                        ProjectStatus {
-                            project_id: project.id.clone(),
-                            state: ConnectionState::Retrying,
-                            message: "SSH 연결이 종료되었습니다".into(),
-                            retry_count,
-                            connected_since: None,
-                        },
-                    )
-                    .await;
-            }
-            Err(error) => {
-                retry_count += 1;
-                // 호스트 키 문제는 재시도해도 풀리지 않고 의심스러운 서버에 계속 접속하게 된다.
-                let host_key_problem = error
-                    .downcast_ref::<ConnectError>()
-                    .is_some_and(ConnectError::is_host_key);
-                let retrying =
-                    project.auto_reconnect && !cancel.is_cancelled() && !host_key_problem;
-                manager
-                    .set_status(
-                        &app,
-                        ProjectStatus {
-                            project_id: project.id.clone(),
-                            state: if retrying {
-                                ConnectionState::Retrying
-                            } else {
-                                ConnectionState::Error
-                            },
-                            message: format!("{error:#}"),
-                            retry_count,
-                            connected_since: None,
-                        },
-                    )
-                    .await;
-                if !retrying {
-                    return;
-                }
-            }
+        .await;
+        if cancel.is_cancelled() {
+            break;
         }
+        if connected_at.is_some_and(|since: Instant| since.elapsed() >= STABLE_AFTER) {
+            retry_count = 0;
+        }
+        retry_count += 1;
 
-        if !project.auto_reconnect {
+        let (message, retryable) = match result {
+            Ok(()) => ("SSH 연결이 종료되었습니다".to_owned(), true),
+            Err(error) => {
+                // Host key and credential problems do not fix themselves; retrying would keep
+                // talking to a suspicious server or risk locking the account.
+                let retryable = error
+                    .downcast_ref::<ConnectError>()
+                    .is_none_or(ConnectError::is_retryable);
+                (format!("{error:#}"), retryable)
+            }
+        };
+        let retrying = project.auto_reconnect && retryable;
+        // stop() may have landed after the check above; do not overwrite its Stopped status.
+        if cancel.is_cancelled() {
+            break;
+        }
+        manager
+            .set_status(
+                &app,
+                ProjectStatus {
+                    project_id: project.id.clone(),
+                    state: if retrying {
+                        ConnectionState::Retrying
+                    } else {
+                        ConnectionState::Error
+                    },
+                    message,
+                    retry_count,
+                    connected_since: None,
+                },
+            )
+            .await;
+        if !retrying {
             return;
         }
+        if cancel.is_cancelled() {
+            break;
+        }
+
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(Duration::from_secs(project.retry_interval_secs.max(1))) => {}
+            _ = tokio::time::sleep(backoff_delay(project.retry_interval_secs, retry_count)) => {}
         }
     }
 
@@ -204,35 +435,28 @@ async fn run_project(
         .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_and_forward(
     manager: &Arc<TunnelManager>,
     app: &AppHandle,
     project: &ProjectConfig,
     secret: Option<&str>,
     retry_count: u32,
+    tunnel_count: usize,
     cancel: &CancellationToken,
     store: &Arc<StdMutex<ConfigStore>>,
+    live: &watch::Sender<LiveSession>,
+    connected_at: &mut Option<Instant>,
 ) -> Result<()> {
-    let enabled: Vec<_> = project
-        .tunnels
-        .iter()
-        .filter(|tunnel| tunnel.enabled)
-        .cloned()
-        .collect();
-    if enabled.is_empty() {
-        anyhow::bail!("활성화된 터널이 없습니다");
-    }
-
-    let mut listeners = Vec::with_capacity(enabled.len());
-    for tunnel in enabled {
-        let address = format!("{}:{}", tunnel.local_host, tunnel.local_port);
-        let listener = TcpListener::bind(&address)
-            .await
-            .with_context(|| format!("로컬 포트를 열 수 없습니다: {address}"))?;
-        listeners.push((listener, tunnel));
-    }
-
-    let session = connect_authenticated(store, &project.id, secret, HostKeyPolicy::AutoAccept).await?;
+    // Race the handshake against stop so a slow server cannot keep a stopped project alive.
+    let connected = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        result = connect_authenticated(store, &project.id, secret, HostKeyPolicy::AutoAccept) => result?,
+    };
+    let session = Arc::new(connected);
+    let cycle = cancel.child_token();
+    live.send_replace(Some((Arc::clone(&session), cycle.clone())));
+    *connected_at = Some(Instant::now());
 
     manager
         .set_status(
@@ -242,9 +466,7 @@ async fn connect_and_forward(
                 state: ConnectionState::Connected,
                 message: format!(
                     "{}개 터널 연결됨 · {}@{}",
-                    listeners.len(),
-                    project.bastion.username,
-                    project.bastion.host
+                    tunnel_count, project.bastion.username, project.bastion.host
                 ),
                 retry_count,
                 connected_since: Some(now_millis()),
@@ -252,75 +474,125 @@ async fn connect_and_forward(
         )
         .await;
 
-    let session = Arc::new(session);
-    let cycle_cancel = cancel.child_token();
-    for (listener, tunnel) in listeners {
-        let handle = Arc::clone(&session);
-        let token = cycle_cancel.clone();
-        tauri::async_runtime::spawn(async move {
-            accept_connections(listener, tunnel, handle, token).await;
-        });
-    }
-
-    let mut interval = tokio::time::interval(Duration::from_secs(
-        project.health_check_interval_secs.max(3),
-    ));
-    interval.tick().await;
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                cycle_cancel.cancel();
-                return Ok(());
-            }
-            _ = interval.tick() => {
-                if session.is_closed() {
-                    cycle_cancel.cancel();
-                    anyhow::bail!("SSH 연결이 끊어졌습니다");
-                }
-                if let Err(error) = session.send_ping().await {
-                    cycle_cancel.cancel();
-                    return Err(error).context("SSH 상태 확인에 실패했습니다");
+    let result = async {
+        let mut interval = tokio::time::interval(Duration::from_secs(
+            project.health_check_interval_secs.max(3),
+        ));
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        interval.tick().await;
+        let mut failures = 0;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                _ = interval.tick() => {
+                    if session.is_closed() {
+                        anyhow::bail!("SSH 연결이 끊어졌습니다");
+                    }
+                    // Awaiting the ping inside the arm would block cancellation, so race it too.
+                    let ping = tokio::select! {
+                        _ = cancel.cancelled() => return Ok(()),
+                        result = tokio::time::timeout(PING_TIMEOUT, session.send_ping()) => result,
+                    };
+                    match ping {
+                        Ok(Ok(())) => failures = 0,
+                        _ => {
+                            failures += 1;
+                            if failures >= PING_MAX_FAILURES {
+                                anyhow::bail!("SSH 상태 확인에 {failures}회 연속 실패했습니다");
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+    .await;
+
+    // Every exit path ends the cycle so in-flight forwards and the dead session are dropped.
+    cycle.cancel();
+    live.send_replace(None);
+    result
 }
 
 async fn accept_connections(
     listener: TcpListener,
     tunnel: TunnelConfig,
-    session: Arc<Handle<ClientHandler>>,
+    stats: Arc<TunnelStats>,
+    live: watch::Receiver<LiveSession>,
     cancel: CancellationToken,
 ) {
+    let _listening = ListeningGuard::new(Arc::clone(&stats));
     loop {
         let accepted = tokio::select! {
             _ = cancel.cancelled() => return,
             result = listener.accept() => result,
         };
-        let Ok((mut local, peer)) = accepted else {
-            return;
-        };
-        let session = Arc::clone(&session);
-        let tunnel = tunnel.clone();
-        let connection_cancel = cancel.clone();
-        tauri::async_runtime::spawn(async move {
-            let opened = tokio::select! {
-                _ = connection_cancel.cancelled() => return,
-                result = session.channel_open_direct_tcpip(
-                    tunnel.remote_host,
-                    tunnel.remote_port.into(),
-                    peer.ip().to_string(),
-                    peer.port().into(),
-                ) => result,
-            };
-            if let Ok(channel) = opened {
-                let mut remote = channel.into_stream();
-                tokio::select! {
-                    _ = connection_cancel.cancelled() => {}
-                    _ = copy_bidirectional(&mut local, &mut remote) => {}
-                }
+        let (local, peer) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                // Transient errors (for example too many open files) must not end the tunnel.
+                eprintln!("[{}] accept failed: {error}", tunnel.name);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
             }
+        };
+        let live = live.clone();
+        let tunnel = tunnel.clone();
+        let cancel = cancel.clone();
+        let stats = Arc::clone(&stats);
+        tauri::async_runtime::spawn(async move {
+            forward(local, peer, tunnel, stats, live, cancel).await;
         });
+    }
+}
+
+async fn forward(
+    mut local: TcpStream,
+    peer: SocketAddr,
+    tunnel: TunnelConfig,
+    stats: Arc<TunnelStats>,
+    mut live: watch::Receiver<LiveSession>,
+    cancel: CancellationToken,
+) {
+    // While the SSH session is down, hold the client briefly instead of refusing it.
+    let current = tokio::select! {
+        _ = cancel.cancelled() => return,
+        waited = tokio::time::timeout(
+            SESSION_WAIT,
+            live.wait_for(|state| state.as_ref().is_some_and(|(handle, _)| !handle.is_closed())),
+        ) => match waited {
+            Ok(Ok(state)) => (*state).clone(),
+            _ => return,
+        },
+    };
+    let Some((session, cycle)) = current else {
+        return;
+    };
+
+    let opened = tokio::select! {
+        _ = cycle.cancelled() => return,
+        result = session.channel_open_direct_tcpip(
+            tunnel.remote_host.clone(),
+            tunnel.remote_port.into(),
+            peer.ip().to_string(),
+            peer.port().into(),
+        ) => result,
+    };
+    match opened {
+        Ok(channel) => {
+            let mut remote = channel.into_stream();
+            // Only connections that actually got a channel count as active.
+            let _active = ActiveGuard::new(Arc::clone(&stats));
+            let mut counted = Counted { inner: &mut local, stats: &stats };
+            tokio::select! {
+                _ = cycle.cancelled() => {}
+                _ = copy_bidirectional(&mut counted, &mut remote) => {}
+            }
+        }
+        Err(error) => eprintln!(
+            "[{}] channel open failed to {}:{}: {error}",
+            tunnel.name, tunnel.remote_host, tunnel.remote_port
+        ),
     }
 }
 
@@ -329,4 +601,66 @@ pub fn now_millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        let steps: Vec<u64> = (1..=7).map(|attempt| backoff_secs(5, attempt)).collect();
+        assert_eq!(steps, [5, 10, 20, 40, 60, 60, 60]);
+    }
+
+    #[test]
+    fn backoff_respects_a_long_user_interval() {
+        assert_eq!(backoff_secs(120, 1), 120);
+        assert_eq!(backoff_secs(120, 5), 120);
+    }
+
+    #[test]
+    fn backoff_handles_zero_and_huge_attempts() {
+        assert_eq!(backoff_secs(0, 0), 1);
+        assert_eq!(backoff_secs(5, u32::MAX), 60);
+    }
+
+    #[tokio::test]
+    async fn counted_tallies_up_and_down_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let stats = TunnelStats::new(&TunnelConfig {
+            id: "t".into(),
+            name: "t".into(),
+            local_host: "127.0.0.1".into(),
+            local_port: 1,
+            remote_host: "h".into(),
+            remote_port: 2,
+            enabled: true,
+            ssh: None,
+        });
+
+        client.write_all(&[7u8; 1000]).await.unwrap();
+        let mut counted = Counted { inner: &mut server, stats: &stats };
+        let mut buf = [0u8; 1000];
+        counted.read_exact(&mut buf).await.unwrap();
+        counted.write_all(&[1u8; 300]).await.unwrap();
+        let mut back = [0u8; 300];
+        client.read_exact(&mut back).await.unwrap();
+
+        assert_eq!(stats.bytes_up.load(Ordering::Relaxed), 1000);
+        assert_eq!(stats.bytes_down.load(Ordering::Relaxed), 300);
+    }
+
+    #[test]
+    fn jitter_stays_within_twenty_percent() {
+        for _ in 0..50 {
+            let millis = backoff_delay(10, 1).as_millis();
+            assert!((8_000..=12_000).contains(&millis), "{millis}");
+        }
+    }
 }

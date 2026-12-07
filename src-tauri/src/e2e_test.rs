@@ -348,3 +348,42 @@ async fn close_during_connect_leaves_no_orphan() {
     pool.acquire(&store, &project.id).await.expect("닫은 뒤에는 새로 연결된다");
     pool.close_project(&project.id).await;
 }
+
+/// A key the server does not know must surface as `Auth` so the tunnel stops retrying
+/// instead of hammering the account until it locks.
+#[tokio::test]
+#[ignore]
+async fn wrong_key_is_classified_as_auth_error() {
+    use crate::model::SessionTarget;
+
+    let dir = temp_dir();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let wrong_key = dir.join("wrong_key");
+    let status = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&wrong_key)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let store = Arc::new(Mutex::new(ConfigStore::in_dir(dir.join("data"))));
+    let mut input = project_input(None);
+    input.bastion.pem_path = wrong_key.to_string_lossy().into_owned();
+    let project = store.lock().unwrap().save_project(input).unwrap();
+    let pool = SessionPool::new();
+
+    let fingerprint = match pool.acquire(&store, &project.id).await {
+        Err(ConnectError::HostKeyUnknown { fingerprint, .. }) => fingerprint,
+        other => panic!("HostKeyUnknown을 기대했지만 {:?}", other.err()),
+    };
+    store
+        .lock()
+        .unwrap()
+        .trust_target_fingerprint(&project.id, &SessionTarget::Bastion, fingerprint)
+        .unwrap();
+
+    match pool.acquire(&store, &project.id).await {
+        Err(error @ ConnectError::Auth(_)) => assert!(!error.is_retryable()),
+        other => panic!("Auth 오류를 기대했지만 {:?}", other.err()),
+    }
+}

@@ -144,3 +144,20 @@ pub enum ConnectionState {
     Retrying,
     Error,
 }
+
+/// One listening local port of a running project, as shown in the port activity panel.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelStatsSnapshot {
+    pub tunnel_id: String,
+    pub name: String,
+    pub local: String,
+    pub remote: String,
+    pub listening: bool,
+    pub active: u32,
+    pub total: u64,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+    pub run_started_at: u64,
+    pub sampled_at: u64,
+}

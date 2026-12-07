@@ -171,6 +171,11 @@ async fn stop_project(
 }
 
 #[tauri::command]
+fn tunnel_stats(state: State<'_, AppState>, project_id: String) -> Vec<model::TunnelStatsSnapshot> {
+    state.manager.stats(&project_id)
+}
+
+#[tauri::command]
 async fn get_statuses(state: State<'_, AppState>) -> Result<Vec<ProjectStatus>, String> {
     let ids = state
         .store
@@ -470,6 +475,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            tunnel_stats,
             load_config,
             save_project,
             delete_project,
