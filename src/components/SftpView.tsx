@@ -46,6 +46,8 @@ export function SftpView({ projectId, target, secret, host, visible, onBusyChang
   const [home, setHome] = useState("/");
   const [entries, setEntries] = useState<RemoteEntry[]>([]);
   const [selected, setSelected] = useState<RemoteEntry | null>(null);
+  // 체크박스로 고른 파일 경로. 한 번에 여러 개를 받을 때 쓴다.
+  const [checked, setChecked] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
   const [connectError, setConnectError] = useState<ConnectError | null>(null);
@@ -74,6 +76,7 @@ export function SftpView({ projectId, target, secret, host, visible, onBusyChang
       const result = await invoke<RemoteEntry[]>("sftp_list", { sessionId: session, path });
       if (request !== requestRef.current) return;
       setEntries(result);
+      setChecked(new Set());
       setSelected(null);
       setCwd(path);
       cwdRef.current = path;
@@ -200,6 +203,40 @@ export function SftpView({ projectId, target, secret, host, visible, onBusyChang
     startTransfer("download", selected.name, "sftp_download", { remotePath: selected.path, localPath, overwrite: true });
   };
 
+  const downloadFile = async (entry: RemoteEntry) => {
+    if (entry.kind !== "file") return;
+    const localPath = await save({ defaultPath: entry.name });
+    if (!localPath) return;
+    startTransfer("download", entry.name, "sftp_download", { remotePath: entry.path, localPath, overwrite: true });
+  };
+
+  const toggleChecked = (path: string) =>
+    setChecked((current) => {
+      const next = new Set(current);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+
+  // 체크한 파일을 고른 폴더에 한꺼번에 받는다. 이미 있는 파일은 덮어쓰지 않고 실패로 표시한다.
+  const downloadChecked = async () => {
+    const files = entries.filter((entry) => entry.kind === "file" && checked.has(entry.path));
+    if (!files.length) return;
+    const folder = await open({ directory: true, multiple: false });
+    if (typeof folder !== "string") return;
+    const sep = folder.includes("\\") ? "\\" : "/";
+    for (const file of files) {
+      // A remote name is untrusted: reject anything that could leave the chosen folder.
+      if (!file.name || file.name === "." || file.name === ".." || /[\\/:\0]/.test(file.name)) {
+        setMessage(`안전하지 않은 파일 이름이라 건너뜁니다: ${file.name}`);
+        continue;
+      }
+      const localPath = folder.endsWith(sep) ? `${folder}${file.name}` : `${folder}${sep}${file.name}`;
+      startTransfer("download", file.name, "sftp_download", { remotePath: file.path, localPath, overwrite: false });
+    }
+    setChecked(new Set());
+  };
+
   const upload = async () => {
     const picked = await open({ multiple: true });
     const paths = Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
@@ -254,13 +291,14 @@ export function SftpView({ projectId, target, secret, host, visible, onBusyChang
         <button className="secondary small" onClick={() => setNameDialog({ mode: "mkdir", value: "" })} disabled={!sessionId}>새 폴더</button>
         <button className="secondary small" onClick={upload} disabled={!sessionId}>업로드</button>
         <button className="secondary small" onClick={download} disabled={!selected || selected.kind !== "file"}>다운로드</button>
+        <button className="secondary small" onClick={downloadChecked} disabled={!checked.size}>선택 {checked.size}개 받기</button>
         <button className="secondary small" onClick={() => selected && setNameDialog({ mode: "rename", value: selected.name, target: selected })} disabled={!selected}>이름 변경</button>
         <button className="danger small" onClick={removeSelected} disabled={!selected}>삭제</button>
       </div>
       {message && <div className="sftp-message">{message}<button onClick={() => setMessage("")}>×</button></div>}
 
       <div className="sftp-table">
-        <div className="sftp-row sftp-head"><span /><span>이름</span><span>크기</span><span>수정 시각</span></div>
+        <div className="sftp-row sftp-head"><span /><span /><span>이름</span><span>크기</span><span>수정 시각</span><span /></div>
         {loading && <div className="sftp-empty">불러오는 중...</div>}
         {!loading && !entries.length && <div className="sftp-empty">비어 있습니다.</div>}
         {!loading && entries.map((entry) => (
@@ -270,10 +308,20 @@ export function SftpView({ projectId, target, secret, host, visible, onBusyChang
             onClick={() => setSelected(entry)}
             onDoubleClick={() => openEntry(entry)}
           >
+            <span onClick={(event) => event.stopPropagation()}>
+              {entry.kind === "file" && (
+                <input type="checkbox" checked={checked.has(entry.path)} onChange={() => toggleChecked(entry.path)} aria-label={`${entry.name} 선택`} />
+              )}
+            </span>
             <span>{entry.kind === "dir" ? "📁" : entry.kind === "symlink" ? "🔗" : "📄"}</span>
             <span className="sftp-name" title={entry.name}>{entry.name}</span>
             <span>{entry.kind === "dir" ? "" : formatBytes(entry.size)}</span>
             <span>{entry.modified ? new Date(entry.modified * 1000).toLocaleString() : ""}</span>
+            <span onClick={(event) => event.stopPropagation()}>
+              {entry.kind === "file" && (
+                <button className="row-download" title="이 파일만 받기" onClick={() => void downloadFile(entry)}>↓</button>
+              )}
+            </span>
           </div>
         ))}
       </div>
