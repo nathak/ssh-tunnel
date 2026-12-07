@@ -3,9 +3,9 @@
 ## 최신 릴리스 다운로드
 
 - [GitHub에서 최신 릴리스 확인 및 다운로드](https://github.com/nathak/ssh-tunnel/releases/latest)
-- [Windows x64 설치 파일 다운로드 (v0.1.0)](https://github.com/nathak/ssh-tunnel/releases/download/v0.1.0/SSH.Tunnel_0.1.0_x64-setup.exe)
-- [macOS Apple Silicon DMG 다운로드 (v0.1.0)](https://github.com/nathak/ssh-tunnel/releases/download/v0.1.0/SSH.Tunnel_0.1.0_aarch64.dmg)
-- [macOS Intel DMG 다운로드 (v0.1.0)](https://github.com/nathak/ssh-tunnel/releases/download/v0.1.0/SSH.Tunnel_0.1.0_x64.dmg)
+- [Windows x64 설치 파일 다운로드 (v0.4.0)](https://github.com/nathak/ssh-tunnel/releases/download/v0.4.0/SSH.Tunnel_0.4.0_x64-setup.exe)
+- [macOS Apple Silicon DMG 다운로드 (v0.4.0)](https://github.com/nathak/ssh-tunnel/releases/download/v0.4.0/SSH.Tunnel_0.4.0_aarch64.dmg)
+- [macOS Intel DMG 다운로드 (v0.4.0)](https://github.com/nathak/ssh-tunnel/releases/download/v0.4.0/SSH.Tunnel_0.4.0_x64.dmg)
 
 Tauri 2, Rust, React, TypeScript로 만든 Windows/macOS용 SSH 로컬 포트 포워딩 관리 앱입니다.
 
@@ -74,7 +74,7 @@ GitHub 저장소의 `Actions` 탭에서 `Desktop package` 워크플로를 수동
 
 워크플로는 수동 실행만 지원하므로 실행하지 않으면 비용이 발생하지 않습니다. private 저장소의 macOS 러너 사용 시간은 GitHub Actions 사용량에 포함됩니다.
 
-빌드된 파일은 [v0.1.0 릴리스](https://github.com/nathak/ssh-tunnel/releases/tag/v0.1.0)에 정식 등록되어 있으며(2026-09-07, `Actions` 실행 [34093332367](https://github.com/nathak/ssh-tunnel/actions/runs/34093332367) 결과물), 위 "최신 릴리스 다운로드" 링크로 바로 받을 수 있습니다.
+빌드된 파일은 [v0.4.0 릴리스](https://github.com/nathak/ssh-tunnel/releases/tag/v0.4.0)에 정식 등록되어 있으며(2026-12-07, `Actions` 실행 [47725565971](https://github.com/nathak/ssh-tunnel/actions/runs/47725565971) 결과물), 위 "최신 릴리스 다운로드" 링크로 바로 받을 수 있습니다.
 
 현재 macOS 빌드는 테스트용 ad-hoc 서명을 사용합니다. 외부 사용자에게 정식 배포할 때는 Apple Developer의 `Developer ID Application` 인증서와 Apple 공증 설정을 추가해야 아래 경고를 없앨 수 있습니다.
 
