@@ -422,6 +422,10 @@ async fn upload_inner(
     cancel: &CancellationToken,
     on_event: &Channel<TransferEvent>,
 ) -> Result<Outcome> {
+    // Dropped items can be folders; only files are supported, so fail before touching the server.
+    if tokio::fs::metadata(local).await.is_ok_and(|meta| meta.is_dir()) {
+        anyhow::bail!("폴더는 업로드할 수 없습니다. 파일만 올릴 수 있습니다: {}", local.display());
+    }
     let exists = sftp.try_exists(remote).await.unwrap_or(false);
     if exists && !overwrite {
         anyhow::bail!("원격에 같은 이름의 파일이 이미 있습니다: {remote}");

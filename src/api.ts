@@ -113,7 +113,41 @@ export interface TunnelStatsSnapshot {
   bytesDown: number;
   runStartedAt: number;
   sampledAt: number;
+  /** Bastion과의 SSH 세션이 지금 살아 있는지. */
+  sessionUp: boolean;
+  /** 대상 서버로 마지막 채널을 연 시각(0이면 아직 없음). */
+  lastOkAt: number;
+  lastErrorAt: number;
+  lastError?: string | null;
 }
 
 export const tunnelStats = (projectId: string) =>
   invoke<TunnelStatsSnapshot[]>("tunnel_stats", { projectId });
+
+/** 사용자가 누를 때만 대상마다 짧은 연결을 한 번 시도해 실제로 닿는지 확인한다. */
+export const probeTunnels = (projectId: string) =>
+  invoke<TunnelStatsSnapshot[]>("probe_tunnels", { projectId });
+
+export type NodeState = "closed" | "reconnecting" | "error" | "busy" | "ready";
+
+/** 리슨 포트 하나의 실제 상태. 포트가 열려 있다는 사실만으로 정상이라고 보지 않는다. */
+export function nodeState(item: TunnelStatsSnapshot): NodeState {
+  if (!item.listening) return "closed";
+  if (!item.sessionUp) return "reconnecting";
+  if (item.lastErrorAt > item.lastOkAt) return "error";
+  return item.active > 0 ? "busy" : "ready";
+}
+
+const WORST: NodeState[] = ["error", "reconnecting", "busy", "ready", "closed"];
+
+/** 여러 상태 중 가장 주의가 필요한 것을 고른다. */
+export const worstState = (states: NodeState[]): NodeState =>
+  WORST.find((state) => states.includes(state)) ?? "closed";
+
+export const STATE_LABEL: Record<NodeState, string> = {
+  closed: "중지됨",
+  reconnecting: "재연결 중",
+  error: "대상 오류",
+  busy: "전송 중",
+  ready: "대기",
+};

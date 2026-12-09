@@ -176,6 +176,14 @@ fn tunnel_stats(state: State<'_, AppState>, project_id: String) -> Vec<model::Tu
 }
 
 #[tauri::command]
+async fn probe_tunnels(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<model::TunnelStatsSnapshot>, String> {
+    state.manager.probe(&project_id).await
+}
+
+#[tauri::command]
 async fn get_statuses(state: State<'_, AppState>) -> Result<Vec<ProjectStatus>, String> {
     let ids = state
         .store
@@ -476,6 +484,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             tunnel_stats,
+            probe_tunnels,
             load_config,
             save_project,
             delete_project,

@@ -160,4 +160,11 @@ pub struct TunnelStatsSnapshot {
     pub bytes_down: u64,
     pub run_started_at: u64,
     pub sampled_at: u64,
+    /// Whether the SSH session to the Bastion is up right now.
+    pub session_up: bool,
+    /// Millis of the last successful channel to the target (0 = never).
+    pub last_ok_at: u64,
+    /// Millis of the last failed attempt to reach the target (0 = never).
+    pub last_error_at: u64,
+    pub last_error: Option<String>,
 }

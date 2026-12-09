@@ -38,9 +38,27 @@ pub struct TunnelStats {
     total: AtomicU64,
     bytes_up: AtomicU64,
     bytes_down: AtomicU64,
+    /// Millis of the last time the target accepted a channel (0 = never).
+    last_ok_at: AtomicU64,
+    /// Last failure to reach the target through the live session, with its time.
+    last_error: StdMutex<Option<(u64, String)>>,
 }
 
 impl TunnelStats {
+    /// Records whether the target could be reached. A later success clears the failure state.
+    fn record(&self, result: std::result::Result<(), String>) {
+        let now = now_millis();
+        match result {
+            Ok(()) => self.last_ok_at.store(now, Ordering::Relaxed),
+            Err(message) => {
+                let message: String = message.chars().take(200).collect();
+                if let Ok(mut slot) = self.last_error.lock() {
+                    *slot = Some((now, message));
+                }
+            }
+        }
+    }
+
     fn new(tunnel: &TunnelConfig) -> Self {
         Self {
             tunnel_id: tunnel.id.clone(),
@@ -52,6 +70,8 @@ impl TunnelStats {
             total: AtomicU64::new(0),
             bytes_up: AtomicU64::new(0),
             bytes_down: AtomicU64::new(0),
+            last_ok_at: AtomicU64::new(0),
+            last_error: StdMutex::new(None),
         }
     }
 }
@@ -60,6 +80,8 @@ impl TunnelStats {
 struct ProjectStats {
     started_at: u64,
     tunnels: Vec<Arc<TunnelStats>>,
+    /// The live SSH session; whether it is up is derived on demand so there is no flag to keep in sync.
+    live: watch::Receiver<LiveSession>,
 }
 
 /// Marks a port as listening for as long as its accept loop lives, however the loop ends.
@@ -154,14 +176,75 @@ impl TunnelManager {
         }
     }
 
+    /// Opens one short channel to every distinct target through the live session and records the result.
+    /// User-triggered only: a bare TCP connect can count as a connection error on some servers.
+    pub async fn probe(&self, project_id: &str) -> std::result::Result<Vec<TunnelStatsSnapshot>, String> {
+        let run = self
+            .stats
+            .lock()
+            .ok()
+            .and_then(|map| map.get(project_id).cloned())
+            .ok_or_else(|| "실행 중인 프로젝트가 아닙니다".to_owned())?;
+        let current = run.live.borrow().clone();
+        let Some((session, cycle)) = current.filter(|(handle, _)| !handle.is_closed()) else {
+            return Err("SSH 세션이 연결되어 있지 않습니다".into());
+        };
+
+        // One probe per distinct target; the result applies to every tunnel that uses it.
+        let mut groups: Vec<(String, Vec<Arc<TunnelStats>>)> = Vec::new();
+        for tunnel in &run.tunnels {
+            match groups.iter_mut().find(|(remote, _)| *remote == tunnel.remote) {
+                Some((_, members)) => members.push(Arc::clone(tunnel)),
+                None => groups.push((tunnel.remote.clone(), vec![Arc::clone(tunnel)])),
+            }
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for (remote, members) in groups {
+            let Some((host, port)) = remote.rsplit_once(':').and_then(|(host, port)| Some((host.to_owned(), port.parse::<u32>().ok()?))) else {
+                continue;
+            };
+            let session = Arc::clone(&session);
+            let cycle = cycle.clone();
+            tasks.spawn(async move {
+                let opened = tokio::select! {
+                    _ = cycle.cancelled() => return,
+                    result = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        session.channel_open_direct_tcpip(host, port, "127.0.0.1".to_owned(), 0),
+                    ) => result,
+                };
+                let outcome = match opened {
+                    Ok(Ok(channel)) => {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), channel.close()).await;
+                        Ok(())
+                    }
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(_) => Err("응답 없음(8초)".to_owned()),
+                };
+                for member in members {
+                    member.record(outcome.clone());
+                }
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+        Ok(self.stats(project_id))
+    }
+
     pub fn stats(&self, project_id: &str) -> Vec<TunnelStatsSnapshot> {
         let Some(run) = self.stats.lock().ok().and_then(|map| map.get(project_id).cloned()) else {
             return Vec::new();
         };
         let sampled_at = now_millis();
+        let session_up = run
+            .live
+            .borrow()
+            .as_ref()
+            .is_some_and(|(handle, _)| !handle.is_closed());
         run.tunnels
             .iter()
-            .map(|tunnel| TunnelStatsSnapshot {
+            .map(|tunnel| {
+                let error = tunnel.last_error.lock().ok().and_then(|slot| slot.clone());
+                TunnelStatsSnapshot {
                 tunnel_id: tunnel.tunnel_id.clone(),
                 name: tunnel.name.clone(),
                 local: tunnel.local.clone(),
@@ -173,6 +256,11 @@ impl TunnelManager {
                 bytes_down: tunnel.bytes_down.load(Ordering::Relaxed),
                 run_started_at: run.started_at,
                 sampled_at,
+                session_up,
+                last_ok_at: tunnel.last_ok_at.load(Ordering::Relaxed),
+                last_error_at: error.as_ref().map_or(0, |(at, _)| *at),
+                last_error: error.map(|(_, message)| message),
+                }
             })
             .collect()
     }
@@ -328,6 +416,7 @@ async fn run_project(
     let run_stats = Arc::new(ProjectStats {
         started_at: now_millis(),
         tunnels: listeners.iter().map(|(_, tunnel)| Arc::new(TunnelStats::new(tunnel))).collect(),
+        live: live_rx.clone(),
     });
     if let Ok(mut map) = manager.stats.lock() {
         map.insert(project.id.clone(), Arc::clone(&run_stats));
@@ -580,6 +669,7 @@ async fn forward(
     };
     match opened {
         Ok(channel) => {
+            stats.record(Ok(()));
             let mut remote = channel.into_stream();
             // Only connections that actually got a channel count as active.
             let _active = ActiveGuard::new(Arc::clone(&stats));
@@ -589,10 +679,16 @@ async fn forward(
                 _ = copy_bidirectional(&mut counted, &mut remote) => {}
             }
         }
-        Err(error) => eprintln!(
-            "[{}] channel open failed to {}:{}: {error}",
-            tunnel.name, tunnel.remote_host, tunnel.remote_port
-        ),
+        Err(error) => {
+            // A dead session also fails here; that is a reconnect, not a problem with the target.
+            if !cycle.is_cancelled() && !session.is_closed() {
+                stats.record(Err(error.to_string()));
+            }
+            eprintln!(
+                "[{}] channel open failed to {}:{}: {error}",
+                tunnel.name, tunnel.remote_host, tunnel.remote_port
+            );
+        }
     }
 }
 
@@ -623,6 +719,30 @@ mod tests {
     fn backoff_handles_zero_and_huge_attempts() {
         assert_eq!(backoff_secs(0, 0), 1);
         assert_eq!(backoff_secs(5, u32::MAX), 60);
+    }
+
+    fn sample_stats() -> TunnelStats {
+        TunnelStats::new(&TunnelConfig {
+            id: "t".into(),
+            name: "t".into(),
+            local_host: "127.0.0.1".into(),
+            local_port: 1,
+            remote_host: "h".into(),
+            remote_port: 2,
+            enabled: true,
+            ssh: None,
+        })
+    }
+
+    #[test]
+    fn record_keeps_the_latest_outcome_and_truncates_errors() {
+        let stats = sample_stats();
+        stats.record(Err("x".repeat(500)));
+        let (error_at, message) = stats.last_error.lock().unwrap().clone().unwrap();
+        assert_eq!(message.chars().count(), 200);
+        assert_eq!(stats.last_ok_at.load(Ordering::Relaxed), 0);
+        stats.record(Ok(()));
+        assert!(stats.last_ok_at.load(Ordering::Relaxed) >= error_at);
     }
 
     #[tokio::test]
@@ -662,5 +782,79 @@ mod tests {
             let millis = backoff_delay(10, 1).as_millis();
             assert!((8_000..=12_000).contains(&millis), "{millis}");
         }
+    }
+
+    /// Drives the real accept/forward path against a live sshd: bytes and connections must be counted,
+    /// and a target that refuses the channel must be recorded as an error.
+    #[tokio::test]
+    #[ignore]
+    async fn forward_path_counts_traffic_and_records_target_errors() {
+        use crate::{
+            e2e_test::{env, project_input, temp_dir},
+            storage::ConfigStore,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = temp_dir();
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let store = Arc::new(StdMutex::new(ConfigStore::in_dir(dir.join("data"))));
+        let mut input = project_input(None);
+        input.tunnels[0].remote_port = env("E2E_PORT").parse().unwrap();
+        let project = store.lock().unwrap().save_project(input).unwrap();
+        let good = project.tunnels[0].clone();
+        let mut bad = good.clone();
+        bad.remote_port = 1;
+
+        let session = connect_authenticated(&store, &project.id, None, HostKeyPolicy::AutoAccept)
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let (_live_tx, live_rx) = watch::channel::<LiveSession>(Some((Arc::new(session), cancel.child_token())));
+
+        let mut addresses = Vec::new();
+        let mut all_stats = Vec::new();
+        for tunnel in [good, bad] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addresses.push(listener.local_addr().unwrap());
+            let stats = Arc::new(TunnelStats::new(&tunnel));
+            all_stats.push(Arc::clone(&stats));
+            tokio::spawn(accept_connections(listener, tunnel, stats, live_rx.clone(), cancel.clone()));
+        }
+
+        // Reachable target: sshd sends its banner (download) and we send ours (upload).
+        let mut client = TcpStream::connect(addresses[0]).await.unwrap();
+        let mut banner = [0u8; 8];
+        tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut banner)).await.unwrap().unwrap();
+        assert_eq!(&banner[..4], b"SSH-");
+        client.write_all(b"SSH-2.0-probe\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let good_stats = &all_stats[0];
+        assert!(good_stats.listening.load(Ordering::Relaxed));
+        assert_eq!(good_stats.total.load(Ordering::Relaxed), 1);
+        assert_eq!(good_stats.active.load(Ordering::Relaxed), 1);
+        assert!(good_stats.bytes_down.load(Ordering::Relaxed) >= 8);
+        assert!(good_stats.bytes_up.load(Ordering::Relaxed) >= 15);
+        assert!(good_stats.last_ok_at.load(Ordering::Relaxed) > 0);
+        drop(client);
+        for _ in 0..50 {
+            if good_stats.active.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(good_stats.active.load(Ordering::Relaxed), 0);
+
+        // Refused target: the channel cannot be opened, which must show up as an error.
+        let _ = TcpStream::connect(addresses[1]).await.unwrap();
+        let bad_stats = &all_stats[1];
+        for _ in 0..50 {
+            if bad_stats.last_error.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(bad_stats.last_error.lock().unwrap().is_some(), "refused target was not recorded");
+        assert_eq!(bad_stats.last_ok_at.load(Ordering::Relaxed), 0);
+        cancel.cancel();
     }
 }

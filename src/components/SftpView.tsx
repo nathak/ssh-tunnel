@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   formatBytes,
   joinRemote,
@@ -47,6 +48,9 @@ export function SftpView({ projectId, target, secret, host, visible, onBusyChang
   const [entries, setEntries] = useState<RemoteEntry[]>([]);
   const [selected, setSelected] = useState<RemoteEntry | null>(null);
   // 체크박스로 고른 파일 경로. 한 번에 여러 개를 받을 때 쓴다.
+  // 파일을 끌어 오는 중인지, 어느 폴더 행 위에 있는지(없으면 현재 폴더).
+  const [dragging, setDragging] = useState(false);
+  const [dropDir, setDropDir] = useState<string | null>(null);
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
@@ -237,16 +241,64 @@ export function SftpView({ projectId, target, secret, host, visible, onBusyChang
     setChecked(new Set());
   };
 
+  // 같은 이름이 이미 있는지는 지금 보고 있는 폴더에서만 알 수 있다. 다른 폴더로 올릴 때는
+  // 백엔드가 덮어쓰지 않고 실패로 돌려주므로 조용히 덮어쓰는 일은 없다.
+  const uploadPaths = (paths: string[], dir: string) => {
+    for (const localPath of paths) {
+      const name = localBaseName(localPath);
+      const exists = dir === cwdRef.current && entries.some((entry) => entry.name === name);
+      if (exists && !window.confirm(`'${name}'이(가) 이미 있습니다. 덮어쓸까요?`)) continue;
+      startTransfer("upload", name, "sftp_upload", { localPath, remotePath: joinRemote(dir, name), overwrite: exists });
+    }
+  };
+  const uploadRef = useRef(uploadPaths);
+  uploadRef.current = uploadPaths;
+
   const upload = async () => {
     const picked = await open({ multiple: true });
     const paths = Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
-    for (const localPath of paths) {
-      const name = localBaseName(localPath);
-      const exists = entries.some((entry) => entry.name === name);
-      if (exists && !window.confirm(`'${name}'이(가) 이미 있습니다. 덮어쓸까요?`)) continue;
-      startTransfer("upload", name, "sftp_upload", { localPath, remotePath: joinRemote(cwd, name), overwrite: exists });
-    }
+    uploadPaths(paths, cwd);
   };
+
+  // OS에서 끌어 온 파일을 놓으면 업로드한다. 폴더 행 위에 놓으면 그 폴더로 올린다.
+  // 창 전체에 하나뿐인 이벤트라서 보이는 SFTP 화면만 받는다.
+  useEffect(() => {
+    if (!visible || !sessionId) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    const dirAt = (x: number, y: number) => {
+      const ratio = window.devicePixelRatio || 1;
+      const element = document.elementFromPoint(x / ratio, y / ratio);
+      return element?.closest<HTMLElement>("[data-drop-dir]")?.dataset.dropDir ?? null;
+    };
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        const payload = event.payload;
+        if (payload.type === "leave") {
+          setDragging(false);
+          setDropDir(null);
+        } else if (payload.type === "drop") {
+          const dir = dirAt(payload.position.x, payload.position.y) ?? cwdRef.current;
+          setDragging(false);
+          setDropDir(null);
+          if (payload.paths.length) uploadRef.current(payload.paths, dir);
+        } else {
+          setDragging(true);
+          setDropDir(dirAt(payload.position.x, payload.position.y));
+        }
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+      setDragging(false);
+      setDropDir(null);
+    };
+  }, [visible, sessionId]);
 
   const cancelTransfer = (item: TransferItem) => {
     if (item.transferId) invoke("sftp_cancel", { transferId: item.transferId }).catch(() => undefined);
@@ -297,14 +349,22 @@ export function SftpView({ projectId, target, secret, host, visible, onBusyChang
       </div>
       {message && <div className="sftp-message">{message}<button onClick={() => setMessage("")}>×</button></div>}
 
-      <div className="sftp-table">
+      {dragging && (
+        <div className="sftp-drop-hint">
+          <strong>여기에 놓으면 업로드합니다</strong>
+          <span>{dropDir ?? cwd}</span>
+        </div>
+      )}
+      <div className={`sftp-table ${dragging ? "dragging" : ""}`}>
+
         <div className="sftp-row sftp-head"><span /><span /><span>이름</span><span>크기</span><span>수정 시각</span><span /></div>
         {loading && <div className="sftp-empty">불러오는 중...</div>}
         {!loading && !entries.length && <div className="sftp-empty">비어 있습니다.</div>}
         {!loading && entries.map((entry) => (
           <div
             key={entry.path}
-            className={`sftp-row ${selected?.path === entry.path ? "selected" : ""}`}
+            className={`sftp-row ${selected?.path === entry.path ? "selected" : ""} ${dropDir === entry.path ? "drop-target" : ""}`}
+            data-drop-dir={entry.kind === "dir" ? entry.path : undefined}
             onClick={() => setSelected(entry)}
             onDoubleClick={() => openEntry(entry)}
           >

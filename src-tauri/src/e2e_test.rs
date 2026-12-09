@@ -20,7 +20,7 @@ use crate::{
     terminal::{TerminalEvent, TerminalManager},
 };
 
-fn env(name: &str) -> String {
+pub(crate) fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("환경 변수 {name}가 필요합니다"))
 }
 
@@ -36,7 +36,7 @@ fn collector<T: serde::de::DeserializeOwned + Send + 'static>() -> (Channel<T>, 
     (channel, events)
 }
 
-fn project_input(fingerprint: Option<String>) -> ProjectInput {
+pub(crate) fn project_input(fingerprint: Option<String>) -> ProjectInput {
     ProjectInput {
         id: String::new(),
         name: "e2e".into(),
@@ -77,7 +77,7 @@ async fn wait_for<T>(events: &Arc<Mutex<Vec<T>>>, done: impl Fn(&[T]) -> bool, w
     panic!("시간 초과: {what}");
 }
 
-fn temp_dir() -> PathBuf {
+pub(crate) fn temp_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ssh-tunnel-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     dir

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { formatBytes, tunnelStats } from "../api";
+import { formatBytes, nodeState, probeTunnels, STATE_LABEL, tunnelStats } from "../api";
 import type { TunnelStatsSnapshot } from "../api";
 import { PortTopology } from "./PortTopology";
 
@@ -42,6 +42,8 @@ function sparkPoints(values: number[], max: number) {
 /** 리슨 중인 로컬 포트마다 상태, 연결 수, 전송 속도 그래프를 보여 준다. */
 export function PortActivity({ projectId, visible, running, bastionLabel }: Props) {
   const [view, setView] = useState<"map" | "cards">("map");
+  const [probing, setProbing] = useState(false);
+  const [probeError, setProbeError] = useState("");
   const [snapshots, setSnapshots] = useState<TunnelStatsSnapshot[]>([]);
   const [, setTick] = useState(0);
   const histories = useRef(new Map<string, History>());
@@ -106,6 +108,20 @@ export function PortActivity({ projectId, visible, running, bastionLabel }: Prop
     return <div className="empty-table">{running ? "포트 현황을 불러오는 중..." : "연결하면 리슨 중인 포트 현황이 표시됩니다."}</div>;
   }
 
+  const probe = async () => {
+    setProbing(true);
+    setProbeError("");
+    try {
+      const fresh = await probeTunnels(projectId);
+      // 속도 샘플 간격이 깨지지 않도록 기록은 건드리지 않고 표시만 새로 고친다.
+      setSnapshots(fresh);
+    } catch (error) {
+      setProbeError(typeof error === "string" ? error : String(error));
+    } finally {
+      setProbing(false);
+    }
+  };
+
   const latest = (item: TunnelStatsSnapshot) => {
     const samples = histories.current.get(item.tunnelId)?.samples ?? [];
     const last = samples[samples.length - 1];
@@ -118,8 +134,19 @@ export function PortActivity({ projectId, visible, running, bastionLabel }: Prop
         <button role="tab" aria-selected={view === "map"} className={view === "map" ? "active" : ""} onClick={() => setView("map")}>구조도</button>
         <button role="tab" aria-selected={view === "cards"} className={view === "cards" ? "active" : ""} onClick={() => setView("cards")}>카드</button>
       </div>
+      <div className="probe-row">
+        <button
+          className="secondary small"
+          onClick={() => void probe()}
+          disabled={!running || probing}
+          title="대상 서버마다 짧은 연결을 한 번 시도해 실제로 닿는지 확인합니다. 일부 서버(MySQL 등)는 이를 비정상 접속으로 셀 수 있으니 자주 누르지 마세요."
+        >
+          {probing ? "확인 중..." : "대상 연결 확인"}
+        </button>
+        {probeError && <span className="probe-error">{probeError}</span>}
+      </div>
       {view === "map" ? (
-        <PortTopology rows={snapshots.map(latest)} bastionLabel={bastionLabel} running={running} />
+        <PortTopology rows={snapshots.map(latest)} bastionLabel={bastionLabel} />
       ) : (
     <div className="port-cards">
       {snapshots.map((item) => {
@@ -129,13 +156,13 @@ export function PortActivity({ projectId, visible, running, bastionLabel }: Prop
         const max = Math.max(1, ...ups, ...downs);
         const up = ups[ups.length - 1] ?? 0;
         const down = downs[downs.length - 1] ?? 0;
-        const state = item.listening ? (item.active > 0 ? "busy" : "listening") : "closed";
+        const state = nodeState(item);
         return (
           <article key={item.tunnelId} className={`port-card ${state}`}>
             <header>
               <span className={`port-dot ${state}`} />
               <strong title={item.name}>{item.name || item.local}</strong>
-              <small>{item.listening ? "리슨 중" : "중지됨"}</small>
+              <small title={item.lastError ?? ""}>{STATE_LABEL[state]}</small>
             </header>
             <p className="port-route">{item.local} → Bastion → {item.remote}</p>
             <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} className="port-spark" role="img" aria-label={`${item.name} 전송 속도 그래프`}>
@@ -144,7 +171,7 @@ export function PortActivity({ projectId, visible, running, bastionLabel }: Prop
               <polyline points={sparkPoints(ups, max)} className="spark-up" fill="none" />
             </svg>
             <dl className="port-stats">
-              <div><dt>활성 연결</dt><dd>{item.active}</dd></div>
+              <div><dt>접속 중</dt><dd>{item.active}</dd></div>
               <div><dt>누적 연결</dt><dd>{item.total}</dd></div>
               <div><dt>↑ 업로드</dt><dd>{formatBytes(up)}/s</dd></div>
               <div><dt>↓ 다운로드</dt><dd>{formatBytes(down)}/s</dd></div>
