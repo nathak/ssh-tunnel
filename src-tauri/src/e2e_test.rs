@@ -237,7 +237,7 @@ async fn host_key_terminal_and_sftp_against_real_server() {
     assert_eq!(names, vec!["file.bin".to_string()], "취소 후 부분 파일이 남았다: {names:?}");
 
     let renamed = format!("{work}/renamed.bin");
-    sftp.rename(&opened.session_id, &remote_file, &renamed).await.unwrap();
+    sftp.rename(&opened.session_id, &remote_file, &renamed, false).await.unwrap();
     assert_eq!(sftp.list(&opened.session_id, &work).await.unwrap()[0].name, "renamed.bin");
     sftp.remove(&opened.session_id, &renamed, false).await.unwrap();
     sftp.remove(&opened.session_id, &work, true).await.unwrap();
@@ -386,4 +386,186 @@ async fn wrong_key_is_classified_as_auth_error() {
         Err(error @ ConnectError::Auth(_)) => assert!(!error.is_retryable()),
         other => panic!("Auth 오류를 기대했지만 {:?}", other.err()),
     }
+}
+
+async fn finished(events: &Arc<Mutex<Vec<TransferEvent>>>) -> TransferEvent {
+    let done = |e: &TransferEvent| {
+        matches!(e, TransferEvent::Completed | TransferEvent::Failed { .. } | TransferEvent::Cancelled)
+    };
+    wait_for(events, |e| e.iter().any(done), "전송 종료").await;
+    events.lock().unwrap().iter().find(|e| done(e)).unwrap().clone()
+}
+
+fn skipped(events: &Arc<Mutex<Vec<TransferEvent>>>) -> usize {
+    events.lock().unwrap().iter().filter(|e| matches!(e, TransferEvent::Skipped { .. })).count()
+}
+
+fn names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Folder upload/download, remote copy and move. The test sshd runs on this machine, so the
+/// "remote" tree can be inspected (and prepared) through the local file system.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore]
+async fn sftp_tree_transfer_copy_and_move() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = temp_dir().canonicalize().unwrap();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let store = Arc::new(Mutex::new(ConfigStore::in_dir(dir.join("data"))));
+    let project = store.lock().unwrap().save_project(project_input(None)).unwrap();
+    let pool = SessionPool::new();
+    let fingerprint = match pool.acquire(&store, &project.id).await {
+        Err(ConnectError::HostKeyUnknown { fingerprint, .. }) => fingerprint,
+        other => panic!("HostKeyUnknown을 기대했지만 {:?}", other.err()),
+    };
+    store.lock().unwrap().trust_target_fingerprint(&project.id, &crate::model::SessionTarget::Bastion, fingerprint).unwrap();
+    let handle = pool.acquire(&store, &project.id).await.unwrap();
+    let sftp = Arc::new(SftpManager::new());
+    let id = sftp.open(handle).await.unwrap().session_id;
+
+    let src = dir.join("src");
+    let remote = dir.join("remote");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::create_dir_all(src.join("empty")).unwrap();
+    std::fs::create_dir_all(&remote).unwrap();
+    let payload: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(src.join("a.bin"), &payload).unwrap();
+    std::fs::set_permissions(src.join("a.bin"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::fs::write(src.join("sub/b.txt"), "hello").unwrap();
+    symlink("a.bin", src.join("link")).unwrap();
+    let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+
+    // Folder upload: links are skipped, everything else arrives with its mode.
+    let up = remote.join("up");
+    let (channel, events) = collector::<TransferEvent>();
+    sftp.upload(&id, path(&src), path(&up), false, channel).await.unwrap();
+    assert!(matches!(finished(&events).await, TransferEvent::Completed), "{:?}", events.lock().unwrap());
+    assert_eq!(skipped(&events), 1);
+    assert_eq!(names(&up), ["a.bin", "empty", "sub"]);
+    assert_eq!(std::fs::read(up.join("a.bin")).unwrap(), payload);
+    assert_eq!(std::fs::metadata(up.join("a.bin")).unwrap().permissions().mode() & 0o777, 0o640);
+    assert_eq!(names(&remote), ["up"], "임시 폴더가 남았다");
+
+    let (channel, events) = collector::<TransferEvent>();
+    sftp.upload(&id, path(&src), path(&up), false, channel).await.unwrap();
+    assert!(matches!(finished(&events).await, TransferEvent::Failed { .. }), "기존 폴더는 덮어쓰지 않는다");
+
+    // Folder download: remote links and names that are unsafe locally are skipped.
+    symlink("/etc/passwd", up.join("lnk")).unwrap();
+    std::fs::write(up.join("a:b"), "x").unwrap();
+    let down = dir.join("down");
+    let (channel, events) = collector::<TransferEvent>();
+    sftp.download(&id, path(&up), path(&down), false, channel).await.unwrap();
+    assert!(matches!(finished(&events).await, TransferEvent::Completed), "{:?}", events.lock().unwrap());
+    assert_eq!(skipped(&events), 2);
+    assert_eq!(names(&down), ["a.bin", "empty", "sub"]);
+    assert_eq!(std::fs::read(down.join("sub/b.txt")).unwrap(), b"hello");
+
+    let (channel, events) = collector::<TransferEvent>();
+    sftp.download(&id, path(&up), path(&down), false, channel).await.unwrap();
+    assert!(matches!(finished(&events).await, TransferEvent::Failed { .. }));
+
+    // Remote copy keeps links as links (this also pins the SYMLINK argument order).
+    let copy = remote.join("copy");
+    let (channel, events) = collector::<TransferEvent>();
+    sftp.copy(&id, path(&up), path(&copy), false, channel).await.unwrap();
+    assert!(matches!(finished(&events).await, TransferEvent::Completed), "{:?}", events.lock().unwrap());
+    assert_eq!(std::fs::read_link(copy.join("lnk")).unwrap(), PathBuf::from("/etc/passwd"));
+    assert_eq!(std::fs::read(copy.join("a.bin")).unwrap(), payload);
+    assert_eq!(std::fs::metadata(copy.join("a.bin")).unwrap().permissions().mode() & 0o777, 0o640);
+    assert_eq!(names(&copy), ["a.bin", "a:b", "empty", "lnk", "sub"]);
+
+    for bad in [path(&copy), path(&up.join("sub/x"))] {
+        let (channel, events) = collector::<TransferEvent>();
+        sftp.copy(&id, path(&up), bad, false, channel).await.unwrap();
+        assert!(matches!(finished(&events).await, TransferEvent::Failed { .. }));
+    }
+    assert_eq!(names(&up.join("sub")), ["b.txt"]);
+
+    // A FIFO would block forever when read, so the copy fails before writing anything.
+    let special = remote.join("special");
+    std::fs::create_dir_all(&special).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(special.join("pipe")).status().unwrap().success());
+    let (channel, events) = collector::<TransferEvent>();
+    sftp.copy(&id, path(&special), path(&remote.join("special-copy")), false, channel).await.unwrap();
+    assert!(matches!(finished(&events).await, TransferEvent::Failed { .. }));
+    assert_eq!(names(&remote), ["copy", "special", "up"]);
+
+    // Move and rename never replace anything.
+    let moved = copy.join("sub/a.bin");
+    sftp.rename(&id, &path(&copy.join("a.bin")), &path(&moved), false).await.unwrap();
+    assert!(moved.exists() && !copy.join("a.bin").exists());
+    assert!(sftp.rename(&id, &path(&copy.join("a:b")), &path(&moved), false).await.is_err());
+    assert_eq!(std::fs::read(&moved).unwrap(), payload);
+    assert!(copy.join("a:b").exists());
+    assert!(sftp.rename(&id, &path(&copy), &path(&copy.join("sub/inside")), false).await.is_err());
+    assert!(sftp.rename(&id, &path(&copy.join("a:b")), &format!("{}/..", path(&copy)), false).await.is_err());
+
+    // Overwrite is opt-in, file over file only, and never touches folders or the source itself.
+    let target = copy.join("target");
+    std::fs::write(&target, "old").unwrap();
+    assert!(sftp.rename(&id, &path(&copy.join("a:b")), &path(&target), false).await.is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    sftp.rename(&id, &path(&copy.join("a:b")), &path(&target), true).await.unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"x");
+    assert!(!copy.join("a:b").exists());
+    assert!(sftp.rename(&id, &path(&target), &path(&copy.join("sub")), true).await.is_err());
+    assert!(sftp.rename(&id, &path(&copy.join("empty")), &path(&target), true).await.is_err());
+    assert!(sftp.rename(&id, &path(&target), &path(&target), true).await.is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"x");
+
+    let (channel, events) = collector::<TransferEvent>();
+    sftp.copy(&id, path(&copy.join("sub/b.txt")), path(&target), true, channel).await.unwrap();
+    assert!(matches!(finished(&events).await, TransferEvent::Completed), "{:?}", events.lock().unwrap());
+    assert_eq!(std::fs::read(&target).unwrap(), b"hello");
+    assert_eq!(names(&copy), ["empty", "lnk", "sub", "target"], "임시 파일이 남았다");
+    for (from, to) in [(copy.join("sub"), target.clone()), (target.clone(), copy.join("sub")), (target.clone(), target.clone())] {
+        let (channel, events) = collector::<TransferEvent>();
+        sftp.copy(&id, path(&from), path(&to), true, channel).await.unwrap();
+        assert!(matches!(finished(&events).await, TransferEvent::Failed { .. }));
+    }
+    assert_eq!(std::fs::read(&target).unwrap(), b"hello");
+
+    // Private sources stay private, also while the transfer is still running.
+    let private = dir.join("private");
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(private.join("secret"), vec![1u8; 32 * 1024 * 1024]).unwrap();
+    std::fs::set_permissions(private.join("secret"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    for (source, destination) in [(private.clone(), remote.join("p-dir")), (private.join("secret"), remote.join("p-file"))] {
+        let (channel, events) = collector::<TransferEvent>();
+        sftp.upload(&id, path(&source), path(&destination), false, channel).await.unwrap();
+        wait_for(&events, |e| e.iter().any(|x| matches!(x, TransferEvent::Progress { .. })), "진행").await;
+        for name in names(&remote).iter().filter(|name| name.ends_with(".part")) {
+            assert_eq!(mode(&remote.join(name)) & 0o077, 0, "전송 중 {name}이 노출됐다");
+        }
+        assert!(matches!(finished(&events).await, TransferEvent::Completed), "{:?}", events.lock().unwrap());
+    }
+    assert_eq!((mode(&remote.join("p-dir")), mode(&remote.join("p-dir/secret")), mode(&remote.join("p-file"))), (0o700, 0o600, 0o600));
+    for extra in ["p-dir/secret", "p-file"] {
+        std::fs::remove_file(remote.join(extra)).unwrap();
+    }
+    std::fs::remove_dir(remote.join("p-dir")).unwrap();
+
+    // Cancelling a folder transfer leaves nothing behind.
+    std::fs::write(src.join("big.bin"), vec![7u8; 64 * 1024 * 1024]).unwrap();
+    let (channel, events) = collector::<TransferEvent>();
+    let transfer = sftp.upload(&id, path(&src), path(&remote.join("cancelled")), false, channel).await.unwrap();
+    wait_for(&events, |e| e.iter().any(|x| matches!(x, TransferEvent::Started { .. })), "시작").await;
+    sftp.cancel(&transfer).await;
+    assert!(matches!(finished(&events).await, TransferEvent::Cancelled), "{:?}", events.lock().unwrap());
+    assert_eq!(names(&remote), ["copy", "special", "up"]);
+
+    sftp.close(&id).await;
+    pool.close_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

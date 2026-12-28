@@ -6,7 +6,10 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use russh_sftp::{client::SftpSession, protocol::FileType};
+use russh_sftp::{
+    client::{error::Error as SftpError, SftpSession},
+    protocol::{FileType, StatusCode},
+};
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tokio::{
@@ -16,7 +19,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::ssh::pool::SshHandle;
+use crate::{
+    ssh::pool::SshHandle,
+    tree::{self, RemoteScan, Side},
+};
 
 const CHUNK_BYTES: usize = 128 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -56,6 +62,8 @@ pub struct SftpOpened {
 pub enum TransferEvent {
     Started { total: u64 },
     Progress { done: u64, total: u64 },
+    /// An item of a folder transfer that was deliberately left out.
+    Skipped { path: String, reason: String, count: u64 },
     Completed,
     Failed { message: String },
     Cancelled,
@@ -79,7 +87,7 @@ pub struct SftpManager {
     transfers: Mutex<HashMap<String, Transfer>>,
 }
 
-async fn open_sftp(handle: &SshHandle) -> Result<SftpSession> {
+pub(crate) async fn open_sftp(handle: &SshHandle) -> Result<SftpSession> {
     let channel = timeout(OPEN_TIMEOUT, handle.channel_open_session())
         .await
         .context("SFTP 채널 열기가 시간 초과되었습니다")?
@@ -172,13 +180,42 @@ impl SftpManager {
             .with_context(|| format!("폴더를 만들지 못했습니다: {path}"))
     }
 
-    pub async fn rename(&self, session_id: &str, from: &str, to: &str) -> Result<()> {
+    /// Renames or moves. With `overwrite` a file may replace a file or link, never a folder.
+    pub async fn rename(&self, session_id: &str, from: &str, to: &str, overwrite: bool) -> Result<()> {
         let entry = self.entry(session_id).await?;
-        entry
-            .session
-            .rename(from, to)
-            .await
-            .with_context(|| format!("이름을 바꾸지 못했습니다: {from}"))
+        let sftp = &entry.session;
+        let (from, to) = resolve(sftp, from, to).await?;
+        if check_target(sftp, &from, &to, overwrite).await? {
+            return tree::replace(sftp, &from, &to).await;
+        }
+        if let Err(error) = sftp.rename(from.as_str(), to.as_str()).await {
+            let hint = if matches!(&error, SftpError::Status(status) if status.status_code == StatusCode::Failure) {
+                " (다른 디스크(마운트)로는 이동하지 못할 수 있습니다. 복사한 뒤 원본을 지우세요)"
+            } else {
+                ""
+            };
+            return Err(error).with_context(|| format!("이름을 바꾸거나 옮기지 못했습니다: {from}{hint}"));
+        }
+        Ok(())
+    }
+
+    /// Copies a file or folder on the server by streaming it through this machine.
+    pub async fn copy(
+        self: &Arc<Self>,
+        session_id: &str,
+        from: String,
+        to: String,
+        overwrite: bool,
+        on_event: Channel<TransferEvent>,
+    ) -> Result<String> {
+        let entry = self.entry(session_id).await?;
+        self.spawn_transfer(session_id, on_event, move |cancel, on_event| async move {
+            let sftp = open_sftp(&entry.handle).await?;
+            let result = copy_remote(&sftp, &from, &to, overwrite, &cancel, &on_event).await;
+            let _ = sftp.close().await;
+            result
+        })
+        .await
     }
 
     /// 파일 또는 빈 디렉터리를 지운다. 비어 있지 않은 디렉터리는 서버가 거부한다.
@@ -289,14 +326,14 @@ impl SftpManager {
     }
 }
 
-enum Outcome {
+pub(crate) enum Outcome {
     Completed,
     Cancelled,
 }
 
 /// 같은 폴더에 만드는 고유한 임시 파일 경로. `<이름>.part`처럼 예측 가능한 이름을 쓰면
 /// 사용자의 실제 파일을 잘라 버리거나 지울 수 있다.
-fn local_part_path(path: &Path) -> PathBuf {
+pub(crate) fn local_part_path(path: &Path) -> PathBuf {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -305,33 +342,11 @@ fn local_part_path(path: &Path) -> PathBuf {
     path.with_file_name(temp)
 }
 
-fn remote_sibling(path: &str, suffix: &str) -> String {
+pub(crate) fn remote_sibling(path: &str, suffix: &str) -> String {
     let unique = uuid::Uuid::new_v4().simple();
     match path.rsplit_once('/') {
         Some((dir, name)) => format!("{dir}/.{name}.{unique}.{suffix}"),
         None => format!(".{path}.{unique}.{suffix}"),
-    }
-}
-
-/// 원격의 기존 파일을 안전하게 `part`로 교체한다. 실패하면 원본이 그대로 남는다.
-async fn replace_remote(sftp: &SftpSession, part: &str, remote: &str) -> Result<()> {
-    // posix-rename은 대상을 원자적으로 덮어쓴다. 서버가 지원하지 않을 때만 대체 경로를 쓴다.
-    if sftp.posix_rename(part, remote).await? {
-        return Ok(());
-    }
-    let backup = remote_sibling(remote, "bak");
-    sftp.rename(remote, backup.as_str())
-        .await
-        .context("기존 원격 파일을 옮기지 못했습니다")?;
-    match sftp.rename(part, remote).await {
-        Ok(()) => {
-            let _ = sftp.remove_file(backup.as_str()).await;
-            Ok(())
-        }
-        Err(error) => {
-            let _ = sftp.rename(backup.as_str(), remote).await;
-            Err(error).context("업로드한 파일로 교체하지 못해 원본을 복구했습니다")
-        }
     }
 }
 
@@ -344,12 +359,28 @@ async fn download_file(
     on_event: &Channel<TransferEvent>,
 ) -> Result<Outcome> {
     if !overwrite && tokio::fs::try_exists(local).await? {
-        anyhow::bail!("같은 이름의 파일이 이미 있습니다: {}", local.display());
+        anyhow::bail!("같은 이름이 이미 있습니다: {}", local.display());
     }
     let sftp = open_sftp(handle).await?;
-    let result = download_inner(&sftp, remote, local, cancel, on_event).await;
+    let result = if sftp.metadata(remote).await.is_ok_and(|meta| meta.is_dir()) {
+        download_folder(&sftp, remote, local, cancel, on_event).await
+    } else {
+        download_inner(&sftp, remote, local, cancel, on_event).await
+    };
     let _ = sftp.close().await;
     result
+}
+
+async fn download_folder(
+    sftp: &SftpSession,
+    remote: &str,
+    local: &Path,
+    cancel: &CancellationToken,
+    on_event: &Channel<TransferEvent>,
+) -> Result<Outcome> {
+    let plan = tree::scan_remote(sftp, remote, RemoteScan::Download, cancel).await?;
+    let source = Side::Remote(sftp, remote.to_string());
+    tree::run(source, Side::Local(local.to_path_buf()), plan, false, cancel, on_event).await
 }
 
 async fn download_inner(
@@ -363,13 +394,15 @@ async fn download_inner(
         .open(remote)
         .await
         .with_context(|| format!("원격 파일을 열 수 없습니다: {remote}"))?;
-    let total = source.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let metadata = source.metadata().await.ok();
+    let total = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mode = metadata.and_then(|m| m.permissions);
 
     let part = local_part_path(local);
-    let mut target = tokio::fs::File::create(&part)
+    let mut target = tree::create_local(&part, mode.is_some())
         .await
         .with_context(|| format!("로컬 파일을 만들 수 없습니다: {}", part.display()))?;
-    let copied = copy_stream(&mut source, &mut target, total, cancel, on_event).await;
+    let copied = copy_file(&mut source, &mut target, total, cancel, on_event).await;
     let outcome = match copied {
         Ok(Outcome::Completed) => target
             .flush()
@@ -383,6 +416,11 @@ async fn download_inner(
 
     match outcome {
         Ok(Outcome::Completed) => {
+            if let Some(mode) = mode {
+                if !tree::set_local_mode(&part, mode & 0o777).await {
+                    tree::warn(on_event, local.display().to_string(), tree::MODE_WARNING);
+                }
+            }
             // std의 rename은 Windows에서도 기존 파일을 덮어쓰므로 먼저 지울 필요가 없다.
             // 지우고 rename이 실패하면 원본을 잃는다.
             if let Err(error) = tokio::fs::rename(&part, local).await {
@@ -422,25 +460,30 @@ async fn upload_inner(
     cancel: &CancellationToken,
     on_event: &Channel<TransferEvent>,
 ) -> Result<Outcome> {
-    // Dropped items can be folders; only files are supported, so fail before touching the server.
     if tokio::fs::metadata(local).await.is_ok_and(|meta| meta.is_dir()) {
-        anyhow::bail!("폴더는 업로드할 수 없습니다. 파일만 올릴 수 있습니다: {}", local.display());
+        let plan = tree::scan_local(local, cancel).await?;
+        let target = Side::Remote(sftp, remote.to_string());
+        return tree::run(Side::Local(local.to_path_buf()), target, plan, false, cancel, on_event).await;
     }
     let exists = sftp.try_exists(remote).await.unwrap_or(false);
+    if exists && sftp.symlink_metadata(remote).await.is_ok_and(|meta| meta.is_dir()) {
+        anyhow::bail!("폴더는 덮어쓸 수 없습니다: {remote}");
+    }
     if exists && !overwrite {
         anyhow::bail!("원격에 같은 이름의 파일이 이미 있습니다: {remote}");
     }
     let mut source = tokio::fs::File::open(local)
         .await
         .with_context(|| format!("로컬 파일을 열 수 없습니다: {}", local.display()))?;
-    let total = source.metadata().await?.len();
+    let metadata = source.metadata().await?;
+    let total = metadata.len();
+    let mode = tree::local_mode(&metadata);
 
     let part = remote_sibling(remote, "part");
-    let mut target = sftp
-        .create(part.as_str())
+    let mut target = tree::create_remote(sftp, &part, mode.is_some())
         .await
         .with_context(|| format!("원격 파일을 만들 수 없습니다: {part}"))?;
-    let copied = copy_stream(&mut source, &mut target, total, cancel, on_event).await;
+    let copied = copy_file(&mut source, &mut target, total, cancel, on_event).await;
     let outcome = match copied {
         Ok(Outcome::Completed) => target
             .flush()
@@ -453,8 +496,13 @@ async fn upload_inner(
 
     match outcome {
         Ok(Outcome::Completed) => {
+            if let Some(mode) = mode {
+                if !tree::set_remote_mode(sftp, &part, mode & 0o777).await {
+                    tree::warn(on_event, remote.to_string(), tree::MODE_WARNING);
+                }
+            }
             let renamed = if exists {
-                replace_remote(sftp, &part, remote).await
+                tree::replace(sftp, &part, remote).await
             } else {
                 sftp.rename(part.as_str(), remote)
                     .await
@@ -473,7 +521,88 @@ async fn upload_inner(
     }
 }
 
-async fn copy_stream<R, W>(
+/// Canonicalizes both parents so that "into itself" and "already exists" checks are reliable.
+/// The names themselves stay unresolved: a symlink is moved as a link.
+async fn resolve(sftp: &SftpSession, from: &str, to: &str) -> Result<(String, String)> {
+    let mut resolved = Vec::with_capacity(2);
+    for path in [from, to] {
+        let (parent, name) = tree::split_remote(path);
+        if !tree::valid_remote_name(name) {
+            anyhow::bail!("올바르지 않은 이름입니다: {path}");
+        }
+        let parent = sftp
+            .canonicalize(parent)
+            .await
+            .with_context(|| format!("폴더를 확인하지 못했습니다: {parent}"))?;
+        resolved.push(tree::join_remote(&parent, name));
+    }
+    let to = resolved.pop().unwrap_or_default();
+    let from = resolved.pop().unwrap_or_default();
+    Ok((from, to))
+}
+
+/// Returns whether an existing target has to be replaced.
+async fn check_target(sftp: &SftpSession, from: &str, to: &str, overwrite: bool) -> Result<bool> {
+    if from == to {
+        anyhow::bail!("원본과 대상이 같습니다: {from}");
+    }
+    let source = sftp
+        .symlink_metadata(from)
+        .await
+        .with_context(|| format!("원본을 확인할 수 없습니다: {from}"))?;
+    if source.is_dir() && tree::is_same_or_descendant(to, from) {
+        anyhow::bail!("폴더를 자기 자신이나 그 하위 폴더로 복사하거나 옮길 수 없습니다: {from}");
+    }
+    if !tree::remote_exists(sftp, to).await? {
+        return Ok(false);
+    }
+    if !overwrite {
+        anyhow::bail!("같은 이름이 이미 있습니다: {to}");
+    }
+    let target = sftp
+        .symlink_metadata(to)
+        .await
+        .with_context(|| format!("대상을 확인할 수 없습니다: {to}"))?;
+    if !tree::overwrite_allowed(source.is_dir(), target.file_type()) {
+        anyhow::bail!("폴더는 덮어쓸 수 없습니다: {to}");
+    }
+    Ok(true)
+}
+
+async fn copy_remote(
+    sftp: &SftpSession,
+    from: &str,
+    to: &str,
+    overwrite: bool,
+    cancel: &CancellationToken,
+    on_event: &Channel<TransferEvent>,
+) -> Result<Outcome> {
+    let (from, to) = resolve(sftp, from, to).await?;
+    check_target(sftp, &from, &to, overwrite).await?;
+    let plan = tree::scan_remote(sftp, &from, RemoteScan::Copy, cancel).await?;
+    tree::run(Side::Remote(sftp, from), Side::Remote(sftp, to), plan, overwrite, cancel, on_event).await
+}
+
+/// Progress over one transfer, which may span many files.
+pub(crate) struct Meter {
+    done: u64,
+    total: u64,
+    last_report: Instant,
+}
+
+impl Meter {
+    pub(crate) fn new(total: u64) -> Self {
+        Self { done: 0, total, last_report: Instant::now() }
+    }
+
+    pub(crate) fn report(&mut self, on_event: &Channel<TransferEvent>) {
+        let _ = on_event.send(TransferEvent::Progress { done: self.done, total: self.total.max(self.done) });
+        self.last_report = Instant::now();
+    }
+}
+
+/// A single-file transfer with its own `Started` and final progress events.
+async fn copy_file<R, W>(
     source: &mut R,
     target: &mut W,
     total: u64,
@@ -485,9 +614,26 @@ where
     W: AsyncWrite + Unpin,
 {
     let _ = on_event.send(TransferEvent::Started { total });
+    let mut meter = Meter::new(total);
+    let outcome = copy_stream(source, target, &mut meter, cancel, on_event).await?;
+    if matches!(outcome, Outcome::Completed) {
+        meter.report(on_event);
+    }
+    Ok(outcome)
+}
+
+pub(crate) async fn copy_stream<R, W>(
+    source: &mut R,
+    target: &mut W,
+    meter: &mut Meter,
+    cancel: &CancellationToken,
+    on_event: &Channel<TransferEvent>,
+) -> Result<Outcome>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut buffer = vec![0u8; CHUNK_BYTES];
-    let mut done: u64 = 0;
-    let mut last_report = Instant::now();
     loop {
         if cancel.is_cancelled() {
             return Ok(Outcome::Cancelled);
@@ -497,17 +643,15 @@ where
             result = source.read(&mut buffer) => result.context("읽는 중 오류가 발생했습니다")?,
         };
         if read == 0 {
-            let _ = on_event.send(TransferEvent::Progress { done, total: total.max(done) });
             return Ok(Outcome::Completed);
         }
         target
             .write_all(&buffer[..read])
             .await
             .context("쓰는 중 오류가 발생했습니다")?;
-        done += read as u64;
-        if last_report.elapsed() >= PROGRESS_INTERVAL {
-            let _ = on_event.send(TransferEvent::Progress { done, total: total.max(done) });
-            last_report = Instant::now();
+        meter.done += read as u64;
+        if meter.last_report.elapsed() >= PROGRESS_INTERVAL {
+            meter.report(on_event);
         }
     }
 }

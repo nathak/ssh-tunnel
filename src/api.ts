@@ -29,6 +29,7 @@ export interface SftpOpened {
 export type TransferEvent =
   | { kind: "started"; total: number }
   | { kind: "progress"; done: number; total: number }
+  | { kind: "skipped"; path: string; reason: string; count: number }
   | { kind: "completed" }
   | { kind: "failed"; message: string }
   | { kind: "cancelled" };
@@ -55,6 +56,25 @@ export function parentRemote(path: string) {
   const trimmed = path.length > 1 ? path.replace(/\/+$/, "") : path;
   const index = trimmed.lastIndexOf("/");
   return index <= 0 ? "/" : trimmed.slice(0, index);
+}
+
+// Mirrors the backend rules; the backend stays the authority.
+export function isValidName(name: string) {
+  return name !== "" && name !== "." && name !== ".." && !/[/\0]/.test(name);
+}
+
+export function isSameOrDescendant(dir: string, source: string) {
+  return dir === source || dir.startsWith(`${source.replace(/\/+$/, "")}/`);
+}
+
+/** `이름 (2).확장자`처럼 겹치지 않는 이름을 고른다. */
+export function suggestCopyName(name: string, taken: Set<string>) {
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const extension = dot > 0 ? name.slice(dot) : "";
+  let index = 2;
+  while (taken.has(`${stem} (${index})${extension}`)) index += 1;
+  return `${stem} (${index})${extension}`;
 }
 
 /** 로컬 경로(Windows의 `\` 포함)에서 파일 이름만 뽑는다. */

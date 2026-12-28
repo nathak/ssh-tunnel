@@ -5,6 +5,7 @@ mod sftp;
 mod ssh;
 mod storage;
 mod terminal;
+mod tree;
 mod tunnel;
 
 use std::{path::PathBuf, sync::{Arc, Mutex}};
@@ -399,10 +400,27 @@ async fn sftp_rename(
     session_id: String,
     from: String,
     to: String,
+    overwrite: bool,
 ) -> Result<(), String> {
     state
         .sftp
-        .rename(&session_id, &from, &to)
+        .rename(&session_id, &from, &to, overwrite)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn sftp_copy(
+    state: State<'_, AppState>,
+    session_id: String,
+    from: String,
+    to: String,
+    overwrite: bool,
+    on_event: Channel<TransferEvent>,
+) -> Result<String, String> {
+    state
+        .sftp
+        .copy(&session_id, from, to, overwrite, on_event)
         .await
         .map_err(|error| format!("{error:#}"))
 }
@@ -504,6 +522,7 @@ pub fn run() {
             sftp_list,
             sftp_mkdir,
             sftp_rename,
+            sftp_copy,
             sftp_remove,
             sftp_download,
             sftp_upload,

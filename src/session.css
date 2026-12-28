@@ -180,3 +180,9 @@ button.work-tab { padding: 9px 16px; font-size: 13px; font-weight: 600; }
 .sftp-drop-hint { display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 8px; padding: 8px 12px; border: 1px dashed #2f80ed; border-radius: 8px; color: #dce8f8; background: #14335a99; font-size: 12px; pointer-events: none; }
 .sftp-drop-hint span { color: #9db9e9; font-family: ui-monospace, Menlo, Consolas, monospace; }
 .sftp-row.drop-target { background: #1d4f8f; outline: 1px solid #2f80ed; }
+.sftp-clip { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; padding: 8px 12px; border: 1px solid #2b4a73; border-radius: 8px; color: #dce8f8; background: #12263f; font-size: 12px; }
+.sftp-clip span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conflict-title { word-break: break-all; }
+.conflict-text { margin: 0 0 12px; color: #9db0c8; font-size: 12px; }
+.conflict-all { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; font-size: 12px; }
+.conflict-all input { width: auto; margin: 0; }
