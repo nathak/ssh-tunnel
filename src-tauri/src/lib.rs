@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod e2e_test;
 mod model;
+mod remote_ops;
 mod sftp;
 mod ssh;
 mod storage;
@@ -426,17 +427,33 @@ async fn sftp_copy(
 }
 
 #[tauri::command]
-async fn sftp_remove(
-    state: State<'_, AppState>,
-    session_id: String,
-    path: String,
-    is_dir: bool,
-) -> Result<(), String> {
-    state
-        .sftp
-        .remove(&session_id, &path, is_dir)
-        .await
-        .map_err(|error| format!("{error:#}"))
+async fn sftp_stat(state: State<'_, AppState>, session_id: String, path: String) -> Result<remote_ops::RemoteStat, String> {
+    state.sftp.stat(&session_id, &path).await.map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn sftp_delete_scan(state: State<'_, AppState>, session_id: String, paths: Vec<String>) -> Result<remote_ops::DeleteSummary, String> {
+    state.sftp.delete_scan(&session_id, paths).await.map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn sftp_delete(state: State<'_, AppState>, session_id: String, paths: Vec<String>, expected: u64, on_event: Channel<TransferEvent>) -> Result<String, String> {
+    state.sftp.delete(&session_id, paths, expected, on_event).await.map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn sftp_chmod(state: State<'_, AppState>, session_id: String, path: String, mode: u32, recursive: bool, on_event: Channel<TransferEvent>) -> Result<String, String> {
+    state.sftp.chmod(&session_id, path, mode, recursive, on_event).await.map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn sftp_read_text(state: State<'_, AppState>, session_id: String, path: String) -> Result<remote_ops::TextFile, String> {
+    state.sftp.read_text(&session_id, &path).await.map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn sftp_write_text(state: State<'_, AppState>, session_id: String, path: String, text: String, eol: remote_ops::Eol, expected: remote_ops::Stamp, force: bool) -> Result<remote_ops::SaveResult, String> {
+    state.sftp.write_text(&session_id, &path, &text, eol, expected, force).await.map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
@@ -462,11 +479,26 @@ async fn sftp_upload(
     local_path: String,
     remote_path: String,
     overwrite: bool,
+    merge: Option<Vec<String>>,
     on_event: Channel<TransferEvent>,
 ) -> Result<String, String> {
     state
         .sftp
-        .upload(&session_id, local_path, remote_path, overwrite, on_event)
+        .upload(&session_id, local_path, remote_path, overwrite, merge, on_event)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn sftp_upload_check(
+    state: State<'_, AppState>,
+    session_id: String,
+    local_path: String,
+    remote_path: String,
+) -> Result<tree::UploadCheck, String> {
+    state
+        .sftp
+        .upload_check(&session_id, local_path, remote_path)
         .await
         .map_err(|error| format!("{error:#}"))
 }
@@ -523,9 +555,15 @@ pub fn run() {
             sftp_mkdir,
             sftp_rename,
             sftp_copy,
-            sftp_remove,
+            sftp_stat,
+            sftp_delete_scan,
+            sftp_delete,
+            sftp_chmod,
+            sftp_read_text,
+            sftp_write_text,
             sftp_download,
             sftp_upload,
+            sftp_upload_check,
             sftp_cancel,
             sftp_close
         ])

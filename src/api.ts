@@ -171,3 +171,54 @@ export const STATE_LABEL: Record<NodeState, string> = {
   busy: "전송 중",
   ready: "대기",
 };
+
+/** 업로드하면 겹치는 항목. `path`는 올리는 항목 안의 상대 경로이며, 항목 자체는 빈 문자열이다. */
+export interface UploadConflict {
+  path: string;
+  canOverwrite: boolean;
+  note: string;
+}
+
+export interface UploadCheck {
+  /** 같은 이름의 폴더가 있어 그 안에 합쳐야 한다. */
+  merge: boolean;
+  conflicts: UploadConflict[];
+}
+
+export interface RemoteStat {
+  path: string;
+  kind: EntryKind;
+  size: number;
+  modified: number | null;
+  mode: number | null;
+  uid: number | null;
+  gid: number | null;
+  user: string | null;
+  group: string | null;
+  linkTarget: string | null;
+}
+
+export interface DeleteSummary {
+  files: number;
+  dirs: number;
+  links: number;
+  others: number;
+  bytes: number;
+  total: number;
+}
+
+/** 읽은 시점의 파일 상태. 저장할 때 다른 곳에서 바뀌었는지 비교한다. */
+export interface Stamp {
+  size: number;
+  mtime: number | null;
+}
+
+export interface TextFile {
+  path: string;
+  text: string;
+  eol: "lf" | "crlf";
+  editable: boolean;
+  stamp: Stamp;
+}
+
+export type SaveResult = { kind: "saved"; stamp: Stamp } | { kind: "changed"; stamp: Stamp };

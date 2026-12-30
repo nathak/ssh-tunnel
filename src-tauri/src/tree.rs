@@ -2,10 +2,13 @@
 //!
 //! Used for folder upload, folder download and remote copy. The source is scanned completely
 //! before anything is written, the copy is built under a hidden temporary name next to the
-//! destination, and only then renamed into place. Existing destinations are never overwritten.
+//! destination, and only then renamed into place. Existing folders are never replaced.
+//!
+//! The exception is a folder upload onto an existing remote folder ([`merge_upload`]): it commits
+//! file by file and replaces only the files the user agreed to.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -15,6 +18,7 @@ use russh_sftp::{
     client::{error::Error as SftpError, SftpSession},
     protocol::{FileAttributes, FileType, OpenFlags, StatusCode},
 };
+use serde::Serialize;
 use tauri::ipc::Channel;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -22,8 +26,8 @@ use tokio_util::sync::CancellationToken;
 use crate::sftp::{copy_stream, local_part_path, remote_sibling, Meter, Outcome, TransferEvent};
 
 /// Bounds against a hostile or broken server that returns directories forever.
-const MAX_ENTRIES: usize = 200_000;
-const MAX_DEPTH: usize = 64;
+pub(crate) const MAX_ENTRIES: usize = 200_000;
+pub(crate) const MAX_DEPTH: usize = 64;
 /// Skipped items reported one by one; the rest is only counted.
 const MAX_SKIP_REPORTS: usize = 20;
 /// Cleanup on a dead connection must not keep a transfer "running" for hours.
@@ -175,6 +179,7 @@ struct Node {
     /// Path below the root, one validated name per element. Empty for the root itself.
     rel: Vec<String>,
     kind: Kind,
+    size: u64,
     perm: Option<u32>,
 }
 
@@ -193,7 +198,7 @@ impl Plan {
         if matches!(kind, Kind::File) {
             self.total += size;
         }
-        self.nodes.push(Node { rel, kind, perm });
+        self.nodes.push(Node { rel, kind, size, perm });
         Ok(())
     }
 
@@ -536,16 +541,7 @@ pub async fn run(
     destination.check_free(source_is_dir, overwrite).await?;
     let mut meter = Meter::new(plan.total);
     let _ = on_event.send(TransferEvent::Started { total: plan.total });
-    for (path, reason) in plan.skipped.iter().take(MAX_SKIP_REPORTS) {
-        warn(on_event, path.clone(), reason);
-    }
-    if let Some(rest) = plan.skipped.len().checked_sub(MAX_SKIP_REPORTS).filter(|rest| *rest > 0) {
-        let _ = on_event.send(TransferEvent::Skipped {
-            path: format!("그 밖의 {rest}개"),
-            reason: "같은 이유들로 건너뜁니다".into(),
-            count: rest as u64,
-        });
-    }
+    report_plan_skips(&plan, on_event);
 
     let staging = destination.staging();
     let mut created: Vec<(&[String], bool)> = Vec::new();
@@ -668,6 +664,403 @@ async fn write_tree<'p>(
     Ok(Outcome::Completed)
 }
 
+/// Reports skipped items one by one up to a limit, then only their number.
+#[derive(Default)]
+pub(crate) struct SkipReporter {
+    shown: usize,
+    rest: u64,
+}
+
+impl SkipReporter {
+    pub(crate) fn add(&mut self, on_event: &Channel<TransferEvent>, path: String, reason: &str) {
+        if self.shown < MAX_SKIP_REPORTS {
+            self.shown += 1;
+            warn(on_event, path, reason);
+        } else {
+            self.rest += 1;
+        }
+    }
+
+    pub(crate) fn finish(self, on_event: &Channel<TransferEvent>) {
+        self.finish_with(on_event, "같은 이유들로 건너뜁니다");
+    }
+
+    pub(crate) fn finish_with(self, on_event: &Channel<TransferEvent>, reason: &str) {
+        if self.rest > 0 {
+            let _ = on_event.send(TransferEvent::Skipped {
+                path: format!("그 밖의 {}개", self.rest),
+                reason: reason.into(),
+                count: self.rest,
+            });
+        }
+    }
+}
+
+fn report_plan_skips(plan: &Plan, on_event: &Channel<TransferEvent>) {
+    let mut skips = SkipReporter::default();
+    for (path, reason) in &plan.skipped {
+        skips.add(on_event, path.clone(), reason);
+    }
+    skips.finish(on_event);
+}
+
+/// The type of a remote entry itself (links are not followed), or `None` when nothing is there.
+pub(crate) async fn remote_type(sftp: &SftpSession, path: &str) -> Result<Option<FileType>> {
+    match sftp.symlink_metadata(path).await {
+        Ok(attrs) => Ok(Some(attrs.file_type())),
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("원격 경로를 확인하지 못했습니다: {path}")),
+    }
+}
+
+/// Mode an overwritten file keeps (special bits are not carried over).
+pub(crate) async fn replaced_mode(sftp: &SftpSession, path: &str) -> Option<u32> {
+    let attrs = sftp.symlink_metadata(path).await.ok()?;
+    matches!(attrs.file_type(), FileType::File).then_some(attrs.permissions?).map(|mode| mode & 0o777)
+}
+
+/// Key of an entry below the upload root. Names never contain '/', so it is unambiguous.
+fn rel_key(rel: &[String]) -> String {
+    rel.join("/")
+}
+
+#[derive(Debug, PartialEq)]
+enum Clash {
+    Free,
+    /// Folder onto a real folder: go inside.
+    Merge,
+    Ask { can_overwrite: bool },
+}
+
+fn clash(source_is_dir: bool, target: Option<FileType>) -> Clash {
+    match target {
+        None => Clash::Free,
+        Some(FileType::Dir) if source_is_dir => Clash::Merge,
+        Some(kind) => Clash::Ask { can_overwrite: overwrite_allowed(source_is_dir, kind) },
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadConflict {
+    /// Path below the uploaded item; empty for the item itself.
+    pub path: String,
+    pub can_overwrite: bool,
+    /// Why it cannot be overwritten; empty when it can.
+    pub note: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadCheck {
+    /// The destination folder exists, so the upload has to merge into it.
+    pub merge: bool,
+    pub conflicts: Vec<UploadConflict>,
+}
+
+fn conflict(path: String, source_is_dir: bool, target: FileType, can_overwrite: bool) -> UploadConflict {
+    let note = match (can_overwrite, source_is_dir, target) {
+        (true, ..) => "",
+        (false, true, FileType::Symlink) => "링크된 폴더 안으로는 올리지 않습니다",
+        _ => "폴더와 파일은 서로 덮어쓸 수 없습니다",
+    };
+    UploadConflict { path, can_overwrite, note }
+}
+
+/// Entry types of one remote folder, and its names in lower case.
+type Listing = (HashMap<String, FileType>, HashSet<String>);
+
+/// Lists what an upload of `local` to `remote` would collide with, without writing anything.
+pub async fn upload_check(sftp: &SftpSession, local: &Path, remote: &str) -> Result<UploadCheck> {
+    let source_is_dir = tokio::fs::metadata(local)
+        .await
+        .with_context(|| format!("로컬 항목을 열 수 없습니다: {}", local.display()))?
+        .is_dir();
+    let mut check = UploadCheck { merge: false, conflicts: Vec::new() };
+    let Some(root) = remote_type(sftp, remote).await? else {
+        return Ok(check);
+    };
+    if let Clash::Ask { can_overwrite } = clash(source_is_dir, Some(root)) {
+        check.conflicts.push(conflict(String::new(), source_is_dir, root, can_overwrite));
+        return Ok(check);
+    }
+    check.merge = true;
+
+    let plan = scan_local(local, &CancellationToken::new()).await?;
+    let mut merged: HashSet<&[String]> = HashSet::from([&[] as &[String]]);
+    // The plan is breadth first, so siblings are next to each other and one listing is enough.
+    let mut listing: Option<(&[String], Listing)> = None;
+    for node in plan.nodes.iter().skip(1) {
+        let rel = node.rel.as_slice();
+        let parent = &rel[..rel.len() - 1];
+        if !merged.contains(parent) {
+            continue;
+        }
+        if listing.as_ref().is_none_or(|(of, _)| *of != parent) {
+            let dir = Side::remote(remote, parent);
+            let entries = sftp.read_dir(dir.as_str()).await.with_context(|| format!("디렉터리를 읽지 못했습니다: {dir}"))?;
+            let mut found = HashMap::new();
+            let mut folded = HashSet::new();
+            for item in entries {
+                let name = item.file_name();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let attrs = item.metadata();
+                let kind = if attrs.permissions.is_some() {
+                    attrs.file_type()
+                } else {
+                    // Gone since the listing: nothing to collide with.
+                    match remote_type(sftp, &join_remote(&dir, &name)).await? {
+                        Some(kind) => kind,
+                        None => continue,
+                    }
+                };
+                folded.insert(name.to_lowercase());
+                found.insert(name, kind);
+            }
+            listing = Some((parent, (found, folded)));
+        }
+        let name = &rel[rel.len() - 1];
+        let target = match &listing {
+            Some((_, (found, folded))) => match found.get(name) {
+                Some(kind) => Some(*kind),
+                // A case-insensitive or normalizing server may still match it: ask about the
+                // exact path, as the transfer will.
+                None if !name.is_ascii() || folded.contains(&name.to_lowercase()) => {
+                    remote_type(sftp, &Side::remote(remote, rel)).await?
+                }
+                None => None,
+            },
+            None => None,
+        };
+        let is_dir = matches!(node.kind, Kind::Dir);
+        match (clash(is_dir, target), target) {
+            (Clash::Merge, _) => {
+                merged.insert(rel);
+            }
+            (Clash::Ask { can_overwrite }, Some(kind)) => {
+                check.conflicts.push(conflict(rel_key(rel), is_dir, kind, can_overwrite));
+            }
+            _ => {}
+        }
+    }
+    Ok(check)
+}
+
+/// Final mode of a folder made by a merge: the source's (the owner keeps access), otherwise what
+/// the server gave it.
+fn folder_mode(source: Option<u32>, default: Option<u32>) -> Option<u32> {
+    // setgid comes from the parent on the server, so group sharing keeps working.
+    let setgid = default.map_or(0, |mode| mode & 0o2000);
+    source.map(|mode| (mode & 0o777) | 0o700 | setgid).or(default.map(|mode| mode & 0o7777))
+}
+
+#[derive(Default)]
+struct Merged {
+    /// Folders made by this transfer, parents first, with the mode they get in the end.
+    made: Vec<(String, Option<u32>)>,
+    /// The temporary file being written.
+    part: Option<String>,
+    files: u64,
+    skips: SkipReporter,
+    /// Permission warnings, capped separately from skipped items.
+    modes: SkipReporter,
+}
+
+/// Uploads a folder into an existing remote folder. Unlike [`run`] this is not all-or-nothing:
+/// every file is committed on its own, and only keys in `overwrite` replace what is there.
+pub async fn merge_upload(
+    sftp: &SftpSession,
+    local: &Path,
+    remote: &str,
+    plan: Plan,
+    overwrite: HashSet<String>,
+    cancel: &CancellationToken,
+    on_event: &Channel<TransferEvent>,
+) -> Result<Outcome> {
+    if cancel.is_cancelled() {
+        return Ok(Outcome::Cancelled);
+    }
+    let mut meter = Meter::new(plan.total);
+    let _ = on_event.send(TransferEvent::Started { total: plan.total });
+    report_plan_skips(&plan, on_event);
+
+    let mut state = Merged::default();
+    let result = merge_tree(sftp, local, remote, &plan, &overwrite, &mut state, &mut meter, cancel, on_event).await;
+    let Merged { made, part, files, skips, mut modes } = state;
+    skips.finish(on_event);
+    let completed = matches!(result, Ok(Outcome::Completed));
+
+    // Remove the unfinished file and, unless all went well, the folders that stayed empty.
+    let had_part = part.is_some();
+    let mut pending = made.len();
+    // After success, restoring modes takes a round trip per folder, so the budget grows with their
+    // number. After a failure the connection may be dead, so it stays bounded.
+    let restoring = Duration::from_millis(200).saturating_mul(made.len() as u32);
+    let budget = if completed { CLEANUP_TIMEOUT.max(restoring) } else { CLEANUP_TIMEOUT };
+    let cleanup = async {
+        let mut leftover = false;
+        if let Some(part) = part {
+            leftover = sftp.remove_file(part).await.is_err();
+        }
+        for (path, mode) in made.iter().rev() {
+            if !completed && sftp.remove_dir(path.as_str()).await.is_ok() {
+                pending -= 1;
+                continue;
+            }
+            if let Some(mode) = mode {
+                if !set_remote_mode(sftp, path, *mode).await {
+                    modes.add(on_event, path.clone(), MODE_WARNING);
+                }
+            }
+            pending -= 1;
+        }
+        leftover
+    };
+    let finished = tokio::time::timeout(budget, cleanup).await;
+    modes.finish_with(on_event, "권한 경고가 더 있습니다");
+    let leftover = finished.unwrap_or_else(|_| {
+        if pending > 0 {
+            warn(on_event, remote.to_string(), &format!("새 폴더 {pending}개의 권한을 되돌리지 못해 소유자만 접근할 수 있습니다"));
+        }
+        had_part
+    });
+
+    let kept = format!("이미 올린 파일 {files}개는 남아 있습니다");
+    match result {
+        Ok(Outcome::Completed) => {
+            meter.report(on_event);
+            Ok(Outcome::Completed)
+        }
+        Ok(Outcome::Cancelled) => {
+            if files > 0 {
+                warn(on_event, remote.to_string(), &kept);
+            }
+            Ok(Outcome::Cancelled)
+        }
+        Err(error) => {
+            let error = if leftover { error.context("임시 파일을 지우지 못했습니다") } else { error };
+            Err(error.context(format!("폴더 병합이 중간에 멈췄습니다. {kept}")))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn merge_tree(
+    sftp: &SftpSession,
+    local: &Path,
+    remote: &str,
+    plan: &Plan,
+    overwrite: &HashSet<String>,
+    state: &mut Merged,
+    meter: &mut Meter,
+    cancel: &CancellationToken,
+    on_event: &Channel<TransferEvent>,
+) -> Result<Outcome> {
+    // Folders that could not be entered, so their contents are skipped too.
+    let mut blocked: HashSet<&[String]> = HashSet::new();
+    for node in plan.nodes.iter().skip(1) {
+        if cancel.is_cancelled() {
+            return Ok(Outcome::Cancelled);
+        }
+        let rel = node.rel.as_slice();
+        // Parents come first, so checking the parent covers the whole subtree.
+        if blocked.contains(&rel[..rel.len() - 1]) {
+            if matches!(node.kind, Kind::Dir) {
+                blocked.insert(rel);
+            }
+            meter.forget(node.size, on_event);
+            continue;
+        }
+        // A subfolder is checked once by lstat; a concurrent swap to a symlink goes unnoticed.
+        let target = Side::remote(remote, rel);
+        let found = remote_type(sftp, &target).await?;
+        match node.kind {
+            Kind::Dir => {
+                let found = match found {
+                    Some(kind) => Some(kind),
+                    None => match sftp.create_dir(target.as_str()).await {
+                        Ok(()) => {
+                            // Read before locking: without a source mode (Windows) this is restored.
+                            let default = sftp.symlink_metadata(target.as_str()).await.ok().and_then(|attrs| attrs.permissions);
+                            state.made.push((target.clone(), folder_mode(node.perm, default)));
+                            if !set_remote_mode(sftp, &target, 0o700).await {
+                                state.modes.add(on_event, target.clone(), "전송 중 다른 사용자의 접근을 막지 못했습니다");
+                            }
+                            None
+                        }
+                        // Someone else may have made it just now.
+                        Err(error) => match remote_type(sftp, &target).await? {
+                            Some(kind) => Some(kind),
+                            None => return Err(error).with_context(|| format!("폴더를 만들지 못했습니다: {target}")),
+                        },
+                    },
+                };
+                if found.is_some_and(|kind| !matches!(kind, FileType::Dir)) {
+                    blocked.insert(rel);
+                    state.skips.add(on_event, target, "같은 이름의 파일이나 링크가 있어 폴더째 건너뜁니다");
+                }
+            }
+            Kind::File => {
+                let replacing = match found {
+                    None => false,
+                    Some(kind) if overwrite.contains(&rel_key(rel)) && overwrite_allowed(false, kind) => true,
+                    Some(_) => {
+                        meter.forget(node.size, on_event);
+                        state.skips.add(on_event, target, "이미 있어 건너뜁니다");
+                        continue;
+                    }
+                };
+                let source = Side::local(local, rel);
+                let mut reader = tokio::fs::File::open(&source)
+                    .await
+                    .with_context(|| format!("파일을 열 수 없습니다: {}", source.display()))?;
+                let part = remote_sibling(&target, "part");
+                // Existing folders are not locked down, so the temporary file itself is private.
+                let kept = if replacing { replaced_mode(sftp, &target).await } else { None };
+                let mut writer = create_remote(sftp, &part, node.perm.is_some() || replacing)
+                    .await
+                    .with_context(|| format!("원격 파일을 만들 수 없습니다: {part}"))?;
+                state.part = Some(part.clone());
+                match copy_stream(&mut reader, &mut writer, meter, cancel, on_event).await {
+                    Ok(Outcome::Completed) => {}
+                    other => {
+                        let _ = writer.shutdown().await;
+                        return other.with_context(|| format!("전송하지 못했습니다: {}", source.display()));
+                    }
+                }
+                let saved = || format!("저장하지 못했습니다: {target}");
+                writer.flush().await.with_context(saved)?;
+                writer.shutdown().await.with_context(saved)?;
+                if let Some(mode) = kept.or(node.perm.map(|mode| mode & 0o777)) {
+                    if !set_remote_mode(sftp, &part, mode).await {
+                        state.modes.add(on_event, target.clone(), MODE_WARNING);
+                    }
+                }
+                // Relies on a plain rename refusing to overwrite, as OpenSSH does.
+                if replacing && remote_exists(sftp, &target).await? {
+                    replace(sftp, &part, &target).await?;
+                } else if let Err(error) = sftp.rename(part.as_str(), target.as_str()).await {
+                    // Plain rename never overwrites on OpenSSH: something appeared meanwhile.
+                    if !remote_exists(sftp, &target).await? {
+                        return Err(error).with_context(|| format!("최종 이름으로 바꾸지 못했습니다: {target}"));
+                    }
+                    sftp.remove_file(part.as_str()).await?;
+                    state.part = None;
+                    state.skips.add(on_event, target, "이미 있어 건너뜁니다");
+                    continue;
+                }
+                state.part = None;
+                state.files += 1;
+            }
+            // Local scans never produce links.
+            Kind::Link(_) => {}
+        }
+    }
+    Ok(Outcome::Completed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,6 +1093,24 @@ mod tests {
         assert!(!overwrite_allowed(false, FileType::Other));
         assert!(!overwrite_allowed(true, FileType::File));
         assert!(!overwrite_allowed(true, FileType::Dir));
+    }
+
+    #[test]
+    fn clash_merges_only_real_folders() {
+        assert_eq!(clash(true, None), Clash::Free);
+        assert_eq!(clash(true, Some(FileType::Dir)), Clash::Merge);
+        assert_eq!(clash(true, Some(FileType::Symlink)), Clash::Ask { can_overwrite: false });
+        assert_eq!(clash(false, Some(FileType::Dir)), Clash::Ask { can_overwrite: false });
+        assert_eq!(clash(false, Some(FileType::File)), Clash::Ask { can_overwrite: true });
+        assert_eq!(rel_key(&["a".into(), "b c".into()]), "a/b c");
+    }
+
+    #[test]
+    fn new_merge_folders_do_not_stay_locked() {
+        assert_eq!(folder_mode(Some(0o40550), Some(0o40755)), Some(0o750));
+        assert_eq!(folder_mode(Some(0o40550), Some(0o42755)), Some(0o2750));
+        assert_eq!(folder_mode(None, Some(0o42775)), Some(0o2775));
+        assert_eq!(folder_mode(None, None), None);
     }
 
     #[test]

@@ -186,3 +186,26 @@ button.work-tab { padding: 9px 16px; font-size: 13px; font-weight: 600; }
 .conflict-text { margin: 0 0 12px; color: #9db0c8; font-size: 12px; }
 .conflict-all { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; font-size: 12px; }
 .conflict-all input { width: auto; margin: 0; }
+.sftp-view { position: relative; }
+.sftp-table:focus-visible { outline: 1px solid #2f80ed; }
+.sftp-head button { padding: 0; border: 0; color: inherit; font: inherit; text-align: left; background: transparent; }
+.sftp-filter { width: 150px; padding: 7px 10px; border: 1px solid #25364f; border-radius: 8px; color: #edf3fc; background: #0b1524; font-size: 12px; }
+.sftp-bookmarks { max-width: 160px; padding: 6px 8px; border: 1px solid #25364f; border-radius: 8px; color: #edf3fc; background: #0b1524; font-size: 12px; }
+.sftp-hidden-toggle { display: flex; align-items: center; gap: 5px; color: #9db0c8; font-size: 12px; }
+.sftp-editor { position: absolute; z-index: 20; inset: 0; display: flex; flex-direction: column; gap: 8px; padding: 14px 28px 20px; background: #08101d; }
+.sftp-editor-bar { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.sftp-editor-bar > span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Menlo, Consolas, monospace; }
+.sftp-editor-status { color: #9db0c8; }
+.sftp-editor textarea { flex: 1; min-height: 0; padding: 12px; border: 1px solid #25364f; border-radius: 8px; color: #edf3fc; background: #0b1524; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.5; resize: none; white-space: pre; tab-size: 4; }
+.sftp-props { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 4px 10px; margin: 0 0 12px; font-size: 12px; }
+.sftp-props dt { color: #71829d; }
+.sftp-props dd { margin: 0; word-break: break-all; }
+.sftp-perms { display: grid; grid-template-columns: 70px repeat(3, 44px); gap: 6px; margin-bottom: 8px; font-size: 12px; }
+.sftp-perms-row { display: contents; }
+.name-dialog .sftp-perms input { width: auto; margin: 0; justify-self: start; }
+.transfer-item.queued { opacity: .7; }
+/* App.css의 input 기본 크기가 체크박스까지 늘리지 않게 한다. */
+.sftp-view input[type="checkbox"], .name-dialog input[type="checkbox"] { width: 15px; height: 15px; margin: 0; padding: 0; box-shadow: none; }
+.sftp-toolbar input.sftp-filter, .sftp-toolbar select.sftp-bookmarks { width: 150px; height: 32px; }
+.sftp-toolbar input.sftp-path { width: auto; height: 32px; }
+.sftp-hidden-toggle { white-space: nowrap; }

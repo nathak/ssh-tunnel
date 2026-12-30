@@ -20,8 +20,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    remote_ops::{self, DeleteSummary, Eol, RemoteStat, SaveResult, Stamp, TextFile},
     ssh::pool::SshHandle,
-    tree::{self, RemoteScan, Side},
+    tree::{self, RemoteScan, Side, UploadCheck},
 };
 
 const CHUNK_BYTES: usize = 128 * 1024;
@@ -218,16 +219,46 @@ impl SftpManager {
         .await
     }
 
-    /// 파일 또는 빈 디렉터리를 지운다. 비어 있지 않은 디렉터리는 서버가 거부한다.
-    /// 재귀 삭제는 심볼릭 링크 처리와 확인 절차가 필요해서 아직 지원하지 않는다.
-    pub async fn remove(&self, session_id: &str, path: &str, is_dir: bool) -> Result<()> {
+    pub async fn stat(&self, session_id: &str, path: &str) -> Result<RemoteStat> {
+        remote_ops::stat(&self.entry(session_id).await?.session, path).await
+    }
+
+    pub async fn read_text(&self, session_id: &str, path: &str) -> Result<TextFile> {
+        remote_ops::read_text(&self.entry(session_id).await?.session, path).await
+    }
+
+    pub async fn write_text(&self, session_id: &str, path: &str, text: &str, eol: Eol, expected: Stamp, force: bool) -> Result<SaveResult> {
+        remote_ops::write_text(&self.entry(session_id).await?.session, path, text, eol, expected, force).await
+    }
+
+    /// Walking a large tree must not block listing, so it gets its own channel.
+    pub async fn delete_scan(&self, session_id: &str, paths: Vec<String>) -> Result<DeleteSummary> {
+        let sftp = open_sftp(&self.entry(session_id).await?.handle).await?;
+        let summary = remote_ops::delete_scan(&sftp, &paths).await;
+        let _ = sftp.close().await;
+        summary
+    }
+
+    pub async fn delete(self: &Arc<Self>, session_id: &str, paths: Vec<String>, expected: u64, on_event: Channel<TransferEvent>) -> Result<String> {
         let entry = self.entry(session_id).await?;
-        let result = if is_dir {
-            entry.session.remove_dir(path).await
-        } else {
-            entry.session.remove_file(path).await
-        };
-        result.with_context(|| format!("삭제하지 못했습니다: {path}"))
+        self.spawn_transfer(session_id, on_event, move |cancel, on_event| async move {
+            let sftp = open_sftp(&entry.handle).await?;
+            let result = remote_ops::delete(&sftp, &paths, expected, &cancel, &on_event).await;
+            let _ = sftp.close().await;
+            result
+        })
+        .await
+    }
+
+    pub async fn chmod(self: &Arc<Self>, session_id: &str, path: String, mode: u32, recursive: bool, on_event: Channel<TransferEvent>) -> Result<String> {
+        let entry = self.entry(session_id).await?;
+        self.spawn_transfer(session_id, on_event, move |cancel, on_event| async move {
+            let sftp = open_sftp(&entry.handle).await?;
+            let result = remote_ops::chmod(&sftp, &path, mode, recursive, &cancel, &on_event).await;
+            let _ = sftp.close().await;
+            result
+        })
+        .await
     }
 
     pub async fn close(&self, session_id: &str) {
@@ -279,14 +310,22 @@ impl SftpManager {
         local: String,
         remote: String,
         overwrite: bool,
+        merge: Option<Vec<String>>,
         on_event: Channel<TransferEvent>,
     ) -> Result<String> {
+        check_upload_name(&remote)?;
         let entry = self.entry(session_id).await?;
         self.spawn_transfer(session_id, on_event, move |cancel, on_event| async move {
-            upload_file(&entry.handle, Path::new(&local), &remote, overwrite, &cancel, &on_event)
+            upload_file(&entry.handle, Path::new(&local), &remote, overwrite, merge, &cancel, &on_event)
                 .await
         })
         .await
+    }
+
+    pub async fn upload_check(&self, session_id: &str, local: String, remote: String) -> Result<UploadCheck> {
+        check_upload_name(&remote)?;
+        let entry = self.entry(session_id).await?;
+        tree::upload_check(&entry.session, Path::new(&local), &remote).await
     }
 
     async fn spawn_transfer<F, Fut>(
@@ -340,6 +379,14 @@ pub(crate) fn local_part_path(path: &Path) -> PathBuf {
         .unwrap_or_default();
     let temp = format!(".{name}.{}.part", uuid::Uuid::new_v4().simple());
     path.with_file_name(temp)
+}
+
+/// An upload must name a new item inside a folder, never the folder itself.
+fn check_upload_name(remote: &str) -> Result<()> {
+    if remote.ends_with('/') || !tree::valid_remote_name(tree::split_remote(remote).1) {
+        anyhow::bail!("올릴 수 없는 이름입니다: {remote}");
+    }
+    Ok(())
 }
 
 pub(crate) fn remote_sibling(path: &str, suffix: &str) -> String {
@@ -443,11 +490,12 @@ async fn upload_file(
     local: &Path,
     remote: &str,
     overwrite: bool,
+    merge: Option<Vec<String>>,
     cancel: &CancellationToken,
     on_event: &Channel<TransferEvent>,
 ) -> Result<Outcome> {
     let sftp = open_sftp(handle).await?;
-    let result = upload_inner(&sftp, local, remote, overwrite, cancel, on_event).await;
+    let result = upload_inner(&sftp, local, remote, overwrite, merge, cancel, on_event).await;
     let _ = sftp.close().await;
     result
 }
@@ -457,11 +505,23 @@ async fn upload_inner(
     local: &Path,
     remote: &str,
     overwrite: bool,
+    merge: Option<Vec<String>>,
     cancel: &CancellationToken,
     on_event: &Channel<TransferEvent>,
 ) -> Result<Outcome> {
     if tokio::fs::metadata(local).await.is_ok_and(|meta| meta.is_dir()) {
         let plan = tree::scan_local(local, cancel).await?;
+        // `merge` lists the files the user agreed to replace inside an existing folder.
+        if let Some(replace) = merge {
+            match tree::remote_type(sftp, remote).await? {
+                Some(FileType::Dir) => {
+                    let replace = replace.into_iter().collect();
+                    return tree::merge_upload(sftp, local, remote, plan, replace, cancel, on_event).await;
+                }
+                Some(_) => anyhow::bail!("같은 이름의 파일이나 링크가 있습니다: {remote}"),
+                None => {}
+            }
+        }
         let target = Side::Remote(sftp, remote.to_string());
         return tree::run(Side::Local(local.to_path_buf()), target, plan, false, cancel, on_event).await;
     }
@@ -479,8 +539,9 @@ async fn upload_inner(
     let total = metadata.len();
     let mode = tree::local_mode(&metadata);
 
+    let kept = if exists { tree::replaced_mode(sftp, remote).await } else { None };
     let part = remote_sibling(remote, "part");
-    let mut target = tree::create_remote(sftp, &part, mode.is_some())
+    let mut target = tree::create_remote(sftp, &part, mode.is_some() || exists)
         .await
         .with_context(|| format!("원격 파일을 만들 수 없습니다: {part}"))?;
     let copied = copy_file(&mut source, &mut target, total, cancel, on_event).await;
@@ -496,8 +557,8 @@ async fn upload_inner(
 
     match outcome {
         Ok(Outcome::Completed) => {
-            if let Some(mode) = mode {
-                if !tree::set_remote_mode(sftp, &part, mode & 0o777).await {
+            if let Some(mode) = kept.or(mode.map(|mode| mode & 0o777)) {
+                if !tree::set_remote_mode(sftp, &part, mode).await {
                     tree::warn(on_event, remote.to_string(), tree::MODE_WARNING);
                 }
             }
@@ -591,6 +652,22 @@ pub(crate) struct Meter {
 }
 
 impl Meter {
+    /// Takes a file that will not be transferred out of the total.
+    /// Progress counted in items instead of bytes.
+    pub(crate) fn add(&mut self, count: u64, on_event: &Channel<TransferEvent>) {
+        self.done += count;
+        if self.last_report.elapsed() >= PROGRESS_INTERVAL {
+            self.report(on_event);
+        }
+    }
+
+    pub(crate) fn forget(&mut self, bytes: u64, on_event: &Channel<TransferEvent>) {
+        self.total = self.total.saturating_sub(bytes);
+        if self.last_report.elapsed() >= PROGRESS_INTERVAL {
+            self.report(on_event);
+        }
+    }
+
     pub(crate) fn new(total: u64) -> Self {
         Self { done: 0, total, last_report: Instant::now() }
     }
